@@ -39,9 +39,9 @@ interface OutboxEvent {
 }
 
 /**
- * Processes the outbox (SPEC §5.7). Each event runs in its own transaction; failures are
- * retried on the next run up to MAX_ATTEMPTS, with the error kept in `last_error`.
- * Triggered right after writes (kickJobs) and every minute by pg_cron as a safety net.
+ * Processes business events transactionally and provider notifications from a separate
+ * durable queue. Event effects and rendered messages commit together; provider I/O runs
+ * after commit without holding a database connection. Triggered after writes and by cron.
  */
 export async function runJobs(deps: Deps, options: { limit?: number; storeId?: string } = {}) {
   const { sql } = deps;
@@ -253,7 +253,6 @@ async function bookingNotice(
           currency: props?.order.currency ?? row.currency,
         });
   await deliver(
-    deps,
     tx,
     event,
     row.order_id,
@@ -279,7 +278,6 @@ async function confirmation(
     bookings: bookings.map((b) => b.view),
   });
   await deliver(
-    deps,
     tx,
     event,
     orderId,
@@ -330,11 +328,10 @@ async function update(
       refunded_amount: event.payload.refunded_amount ?? 0,
     });
   }
-  await deliver(deps, tx, event, orderId, props.email, `order_${kind}`, email);
+  await deliver(tx, event, orderId, props.email, `order_${kind}`, email);
 }
 
 async function deliver(
-  _deps: Deps,
   tx: TransactionSql,
   event: OutboxEvent,
   orderId: string | null,
