@@ -5,7 +5,7 @@ import {
   toLocale,
   type RenderedEmail,
 } from '@sellbase/emails';
-import type { NotifyAdapter } from '@sellbase/core';
+import type { NotifyAdapter, NotifyMessage } from '@sellbase/core';
 import type { TransactionSql } from 'postgres';
 import type { Deps } from './deps.js';
 import { reconcileCheckoutExpirations } from './checkout-lifecycle.js';
@@ -39,32 +39,6 @@ interface OutboxEvent {
 }
 
 /**
- * Edge notification factories query settings and Vault through the shared pool.
- * Resolve them before reserving a transaction connection; otherwise concurrent
- * workers can occupy every connection and wait for their own dependency queries.
- */
-async function notificationDeps(
-  deps: Deps,
-  storeId: string,
-  adapters: Map<string, NotifyAdapter>,
-): Promise<Deps> {
-  try {
-    const adapter = adapters.get(storeId) ?? (await deps.notify(storeId));
-    adapters.set(storeId, adapter);
-    return { ...deps, notify: async () => adapter };
-  } catch (error) {
-    // Account for a failed dependency only if the claimed event needs it. Events
-    // without email side effects can still complete when email is unavailable.
-    return {
-      ...deps,
-      notify: async () => {
-        throw error;
-      },
-    };
-  }
-}
-
-/**
  * Processes the outbox (SPEC §5.7). Each event runs in its own transaction; failures are
  * retried on the next run up to MAX_ATTEMPTS, with the error kept in `last_error`.
  * Triggered right after writes (kickJobs) and every minute by pg_cron as a safety net.
@@ -80,9 +54,7 @@ export async function runJobs(deps: Deps, options: { limit?: number; storeId?: s
        ${options.storeId ? sql`and store_id = ${options.storeId}` : sql``}
      order by created_at limit ${options.limit ?? 50}`;
 
-  const notifications = new Map<string, NotifyAdapter>();
   for (const event of events) {
-    const prepared = await notificationDeps(deps, event.store_id, notifications);
     const outcome = await sql.begin(async (tx) => {
       const [locked] = await tx<OutboxEvent[]>`
         select id, type, store_id, entity, entity_id, payload, created_at from sellbase.events
@@ -94,7 +66,7 @@ export async function runJobs(deps: Deps, options: { limit?: number; storeId?: s
         // Roll back partial fulfillment/notification writes on failure, while keeping
         // the claim locked until the retry counter and error have been committed.
         await tx.savepoint(async (attempt) => {
-          await handle(prepared, attempt, locked);
+          await handle(deps, attempt, locked);
           await enqueueWebhooks(attempt, locked);
           await attempt`update sellbase.events set processed_at = now(), attempts = attempts + 1, last_error = null where id = ${locked.id}`;
         });
@@ -109,6 +81,7 @@ export async function runJobs(deps: Deps, options: { limit?: number; storeId?: s
     if (outcome === 'failed') summary.failed += 1;
   }
   await sendReminders(deps, summary, options.storeId);
+  await deliverPendingNotifications(deps, summary, options.storeId);
   summary.processed += await sendCartRecoveries(deps, options.storeId);
   const hooks = await deliverWebhooks(deps, options.storeId ? { storeId: options.storeId } : {});
   // Fulfillment and notifications must not wait behind a slow payment provider.
@@ -149,7 +122,6 @@ async function sendReminders(
     for (const booking of due) {
       if (!booking.send || !booking.email) continue;
       try {
-        const notify = await deps.notify(booking.store_id);
         await sql.begin(async (tx) => {
           const [b] = await loadBookingsForEmail(tx, { bookingId: booking.id });
           if (!b || !booking.email) return;
@@ -171,26 +143,20 @@ async function sendReminders(
             booking: view,
           });
           const template = `booking_reminder_${hours}h`;
-          const sent = await notify.send({
+          await queueNotification(tx, {
+            storeId: booking.store_id,
+            eventId: null,
+            orderId: booking.order_id,
             to: booking.email,
-            ...email,
+            template,
+            email,
             attachments: [attachment],
-            idempotency_key: `reminder-${hours}h-${booking.id}`,
           });
-          await tx`
-            insert into sellbase.notifications (store_id, channel, "to", template, status, provider_message_id)
-            values (${booking.store_id}, 'email', ${booking.email}, ${template}, 'sent', ${sent.provider_message_id})`;
-          if (booking.order_id) {
-            await tx`
-              insert into sellbase.order_events (store_id, order_id, type, message, data)
-              values (${booking.store_id}, ${booking.order_id}, 'notification.sent', ${`Email sent: ${email.subject}`},
-                      ${tx.json({ to: booking.email, template, provider: notify.id } as never)})`;
-          }
+
         });
-        summary.processed += 1;
       } catch (error) {
         summary.failed += 1;
-        console.error('[sellbase-jobs] reminder failed', booking.id, error);
+        console.error('[sellbase-jobs] reminder queue failed', booking.id, error);
       }
     }
   }
@@ -365,7 +331,7 @@ async function update(
 }
 
 async function deliver(
-  deps: Deps,
+  _deps: Deps,
   tx: TransactionSql,
   event: OutboxEvent,
   orderId: string | null,
@@ -374,24 +340,122 @@ async function deliver(
   email: RenderedEmail,
   attachments: { filename: string; content_base64: string; content_type: string }[] = [],
 ) {
-  const notify = await deps.notify(event.store_id);
-  const [notification] = await tx<{ id: string }[]>`
-    insert into sellbase.notifications (store_id, event_id, channel, "to", template)
-    values (${event.store_id}, ${event.id}, 'email', ${to}, ${template}) returning id`;
-  // Reuse the event key across retries. Provider deduplication is time-bounded;
-  // rolling back this transaction cannot undo an accepted external send.
-  const sent = await notify.send({
+  await queueNotification(tx, {
+    storeId: event.store_id,
+    eventId: event.id,
+    orderId,
     to,
-    ...email,
-    ...(attachments.length ? { attachments } : {}),
-    idempotency_key: `${template}-${event.id}`,
+    template,
+    email,
+    attachments,
   });
-  await tx`
-    update sellbase.notifications set status = 'sent', provider_message_id = ${sent.provider_message_id}
-     where id = ${notification?.id ?? null}`;
-  if (orderId)
-    await tx`
-    insert into sellbase.order_events (store_id, order_id, type, message, data)
-    values (${event.store_id}, ${orderId}, 'notification.sent', ${`Email sent: ${email.subject}`},
-            ${tx.json({ to, template, provider: notify.id } as never)})`;
+}
+
+/** Persist the complete message in the same transaction as the event's business effects. */
+async function queueNotification(
+  tx: TransactionSql,
+  input: {
+    storeId: string;
+    eventId: string | null;
+    orderId: string | null;
+    to: string;
+    template: string;
+    email: RenderedEmail;
+    attachments?: { filename: string; content_base64: string; content_type: string }[];
+  },
+) {
+  const [notification] = await tx<{ id: string }[]>\`
+    insert into sellbase.notifications (store_id, event_id, channel, "to", template)
+    values (${input.storeId}, ${input.eventId}, 'email', ${input.to}, ${input.template})
+    returning id\`;
+  if (!notification) throw new Error('Notification record was not created.');
+  const message: NotifyMessage = {
+    to: input.to,
+    ...input.email,
+    ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    idempotency_key: `notification-${notification.id}`,
+  };
+  await tx\`
+    insert into sellbase.notification_outbox (notification_id, store_id, order_id, payload)
+    values (${notification.id}, ${input.storeId}, ${input.orderId}, ${tx.json(message as never)})\`;
+}
+
+/**
+ * Claims a durable delivery in a short transaction, sends without holding a database
+ * connection, then records the provider result. A stale lease is recoverable after a
+ * worker crash. Provider idempotency protects the send/acknowledgement crash window.
+ */
+async function deliverPendingNotifications(
+  deps: Deps,
+  summary: { processed: number; failed: number },
+  storeId?: string,
+) {
+  const { sql } = deps;
+  const candidates = await sql<{ notification_id: string; store_id: string }[]>\`
+    select notification_id, store_id from sellbase.notification_outbox
+     where next_attempt_at <= now() and attempts < ${MAX_ATTEMPTS}
+       and (locked_at is null or locked_at < now() - interval '5 minutes')
+       ${storeId ? sql\`and store_id = ${storeId}\` : sql\`\`}
+     order by next_attempt_at, created_at limit 50\`;
+
+  const adapters = new Map<string, NotifyAdapter>();
+  for (const candidate of candidates) {
+    const [claimed] = await sql.begin(async (tx) => tx<{
+      notification_id: string;
+      store_id: string;
+      order_id: string | null;
+      payload: NotifyMessage;
+      attempts: number;
+    }[]>\`
+      update sellbase.notification_outbox
+         set locked_at = now(), attempts = attempts + 1
+       where notification_id = ${candidate.notification_id}
+         and next_attempt_at <= now() and attempts < ${MAX_ATTEMPTS}
+         and (locked_at is null or locked_at < now() - interval '5 minutes')
+       returning notification_id, store_id, order_id, payload, attempts\`);
+    if (!claimed) continue;
+
+    try {
+      const adapter = adapters.get(claimed.store_id) ?? (await deps.notify(claimed.store_id));
+      adapters.set(claimed.store_id, adapter);
+      const sent = await adapter.send(claimed.payload);
+      await sql.begin(async (tx) => {
+        await tx\`
+          update sellbase.notifications
+             set status = 'sent', provider_message_id = ${sent.provider_message_id}, error = null
+           where id = ${claimed.notification_id}\`;
+        await tx\`delete from sellbase.notification_outbox where notification_id = ${claimed.notification_id}\`;
+        if (claimed.order_id) {
+          await tx\`
+            insert into sellbase.order_events (store_id, order_id, type, message, data)
+            values (${claimed.store_id}, ${claimed.order_id}, 'notification.sent',
+                    ${`Email sent: ${claimed.payload.subject}`},
+                    ${tx.json({ to: claimed.payload.to, provider: adapter.id, notification_id: claimed.notification_id } as never)})\`;
+        }
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const terminal = claimed.attempts >= MAX_ATTEMPTS;
+      const delayMs = Math.min(60 * 60_000, 30_000 * 2 ** (claimed.attempts - 1));
+      await sql.begin(async (tx) => {
+        if (terminal) {
+          await tx\`
+            update sellbase.notifications set status = 'failed', error = ${message}
+             where id = ${claimed.notification_id}\`;
+          await tx\`delete from sellbase.notification_outbox where notification_id = ${claimed.notification_id}\`;
+        } else {
+          await tx\`
+            update sellbase.notifications set error = ${message}
+             where id = ${claimed.notification_id}\`;
+          await tx\`
+            update sellbase.notification_outbox
+               set locked_at = null,
+                   next_attempt_at = now() + (${delayMs}::text || ' milliseconds')::interval,
+                   last_error = ${message}
+             where notification_id = ${claimed.notification_id}\`;
+        }
+      });
+      summary.failed += 1;
+    }
+  }
 }
