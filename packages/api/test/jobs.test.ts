@@ -205,7 +205,7 @@ describe('durable notification outbox', () => {
 
     for (let attempt = 1; attempt <= 8; attempt += 1) {
       if (attempt > 1)
-        await sql`update sellbase.notification_outbox set next_attempt_at = now()`;
+        await sql`update sellbase.notification_outbox set next_attempt_at = now() where store_id = ${store.storeId}`;
       expect(await runJobs(store.deps, { storeId: store.storeId })).toMatchObject({
         processed: attempt === 1 ? 1 : 0,
         failed: 1,
