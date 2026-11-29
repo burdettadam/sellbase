@@ -20,6 +20,7 @@
 - Add `--admin-url` to hosted install commands that invite an owner. Use the exact route (`/admin/` for the static admin), add it to **Supabase Auth → URL Configuration → Redirect URLs**, and configure the production Site URL. The option does not update Supabase Auth settings or the checkout store URL. See the [deploy guide](docs/guides/deploy.md).
 - Upgrade the API and admin together with `sellbase upgrade` for physical-spec preservation. To clear a customs code, send `hs_code: null`; omission now preserves it. See [physical variants](docs/guides/physical-variants.md) for the shared controls and per-variant API updates.
 - Apply migration **0010** before deploying the matching API, webhook and jobs functions; verify the jobs schedule and Stripe webhook delivery. Review already-expired legacy sessions before reopening checkout.
+- Apply migration **0012** before deploying the matching API and jobs functions. The doctor now expects schema `0012`; the private notification payload table has no authenticated/anonymous access. Deploy the migration and functions together so new queued messages are not written against an older worker.
 - An uncertain create with no saved Stripe session ID can keep inventory reserved until a signed event or operator reconciliation resolves it. Read the [upgrade and recovery guide](docs/guides/checkout-reservations.md), also [in Spanish](docs/guides/reservas-checkout.md). Manual orders, deposit amounts, balances and non-Stripe expiry behavior are unchanged.
 
 ## 0.3.3 — Easier to find
