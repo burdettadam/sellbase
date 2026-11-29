@@ -145,9 +145,9 @@ describe('outbox job claims and retries', () => {
   it('commits all candidate business events before starting provider delivery', async () => {
     const s = await createTestStore();
     const eventId = await notificationEvent(s);
-    const [other] = await sql<{ id: string }[]>\`
+    const [other] = await sql<{ id: string }[]>`
       insert into sellbase.events (store_id, type, entity)
-      values (${s.storeId}, 'product.updated', 'product') returning id\`;
+      values (${s.storeId}, 'product.updated', 'product') returning id`;
     const entered = gate();
     const release = gate();
     const provider = await s.deps.notify(s.storeId);
