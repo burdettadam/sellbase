@@ -13,13 +13,17 @@ The previous implementation also resolved notification adapters from inside the 
 Persist the rendered message in a private `sellbase.notification_outbox` row in the same transaction as the business effects and visible `sellbase.notifications` record. Commit the business transaction before contacting the email provider.
 
 A separate worker:
+
 1. Selects due rows and claims each with a short transaction and a lease update.
 2. Resolves the provider adapter and sends the message after the claim transaction has committed.
-3. Uses a stable idempotency key derived from the notification record ID across every retry.
-4. Records provider success and removes the private payload, or schedules bounded retries with exponential backoff.
-5. Marks the visible notification failed after eight unsuccessful attempts.
+3. Persists and reuses the existing event/template or booking/reminder idempotency key. This also preserves provider deduplication when an older worker sent the message but failed before committing its transaction during an upgrade.
+4. Locks and rechecks the claimed attempt before recording success or failure. The attempt counter is monotonic, so a stale worker cannot overwrite a newer lease, remove its payload or add a duplicate timeline entry.
+5. Records provider success and removes the private payload, or schedules bounded retries with exponential backoff.
+6. Marks the visible notification failed when eight attempts are exhausted. A worker that disappears during the final attempt leaves an ambiguous provider outcome for operator review.
 
 A worker crash leaves a lease that becomes reclaimable after five minutes. The provider call never holds a database transaction or connection. The private payload table has RLS enabled and no anon/authenticated grants or user-facing policies; only the service role can read or mutate queued message bodies.
+
+The existing booking `reminder_*_sent_at` columns now record successful queueing. Actual provider acceptance remains visible in `notifications.status`. Claiming the reminder timestamp and inserting its message happen in one transaction. A delivery failure therefore leaves one retryable message instead of preventing another attempt at the reminder.
 
 ## Delivery guarantees and limits
 
