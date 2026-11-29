@@ -393,19 +393,19 @@ async function deliverPendingNotifications(
   const { sql } = deps;
   // A process can die after claiming its final allowed attempt. Once that lease
   // expires, surface the exhausted notification as failed instead of leaving it pending.
-  const abandoned = await sql<{ notification_id: string }[]>\`
+  const abandoned = await sql<{ notification_id: string }[]>`
     update sellbase.notification_outbox
        set locked_at = null, last_error = coalesce(last_error, 'Delivery worker stopped after the final attempt.')
      where attempts >= ${MAX_ATTEMPTS}
        and locked_at < now() - interval '5 minutes'
-     returning notification_id\`;
+     returning notification_id`;
   for (const row of abandoned) {
-    await sql\`
+    await sql`
       update sellbase.notifications
          set status = 'failed',
              error = coalesce(error, 'Delivery worker stopped after the final attempt.')
-       where id = ${row.notification_id} and status = 'pending'\`;
-    await sql\`delete from sellbase.notification_outbox where notification_id = ${row.notification_id}\`;
+       where id = ${row.notification_id} and status = 'pending'`;
+    await sql`delete from sellbase.notification_outbox where notification_id = ${row.notification_id}`;
     summary.failed += 1;
   }
 
