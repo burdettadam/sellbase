@@ -104,27 +104,32 @@ async function sendReminders(
     ['reminder_24h_sent_at', 24],
     ['reminder_2h_sent_at', 2],
   ] as const) {
-    const due = await sql<
-      {
-        id: string;
-        store_id: string;
-        order_id: string | null;
-        email: string | null;
-        send: boolean;
-      }[]
-    >`
-      update sellbase.bookings set ${sql(column)} = now()
+    const candidates = await sql<{ id: string }[]>\`
+      select id from sellbase.bookings
        where status = 'confirmed' and ${sql(column)} is null and email is not null
-         ${storeId ? sql`and store_id = ${storeId}` : sql``}
+         ${storeId ? sql\`and store_id = ${storeId}\` : sql\`\`}
          and starts_at <= now() + ${`${hours} hours`}::interval and starts_at > now()
-         ${hours === 24 ? sql`and starts_at > now() + interval '2 hours'` : sql``}
-      returning id, store_id, order_id, email::text, created_at < starts_at - ${`${hours} hours`}::interval as send`;
-    for (const booking of due) {
-      if (!booking.send || !booking.email) continue;
+         ${hours === 24 ? sql\`and starts_at > now() + interval '2 hours'\` : sql\`\`}
+       order by starts_at limit 50\`;
+    for (const candidate of candidates) {
       try {
+        // Claiming the reminder and queuing its email are atomic. If rendering or
+        // persistence fails, the reminder timestamp rolls back and the next run retries.
         await sql.begin(async (tx) => {
+          const [booking] = await tx<{
+            id: string;
+            store_id: string;
+            order_id: string | null;
+            email: string | null;
+            send: boolean;
+          }[]>\`
+            update sellbase.bookings set ${tx(column)} = now()
+             where id = ${candidate.id} and status = 'confirmed' and ${tx(column)} is null
+             returning id, store_id, order_id, email::text,
+                       created_at < starts_at - ${`${hours} hours`}::interval as send\`;
+          if (!booking?.send || !booking.email) return;
           const [b] = await loadBookingsForEmail(tx, { bookingId: booking.id });
-          if (!b || !booking.email) return;
+          if (!b) return;
           const props = booking.order_id
             ? await loadOrderEmailProps(tx, booking.order_id, [])
             : null;
@@ -142,21 +147,19 @@ async function sendReminders(
             locale,
             booking: view,
           });
-          const template = `booking_reminder_${hours}h`;
           await queueNotification(tx, {
             storeId: booking.store_id,
             eventId: null,
             orderId: booking.order_id,
             to: booking.email,
-            template,
+            template: `booking_reminder_${hours}h`,
             email,
             attachments: [attachment],
           });
-
         });
       } catch (error) {
         summary.failed += 1;
-        console.error('[sellbase-jobs] reminder queue failed', booking.id, error);
+        console.error('[sellbase-jobs] reminder queue failed', candidate.id, error);
       }
     }
   }
