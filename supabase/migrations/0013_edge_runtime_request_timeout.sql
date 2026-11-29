@@ -58,4 +58,4 @@ $$;
 revoke execute on function sellbase.invoke_jobs() from public;
 grant execute on function sellbase.invoke_jobs() to service_role;
 
-insert into sellbase.schema_version (version, sellbase_version) values ('0013', '0.3.4');
+insert into sellbase.schema_version (version, sellbase_version) values ('0013', '0.3.3');
