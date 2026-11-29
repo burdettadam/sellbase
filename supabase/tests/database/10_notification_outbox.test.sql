@@ -21,7 +21,7 @@ select ok(
   'authenticated staff cannot read queued message bodies or download tokens'
 );
 select ok(
-  has_table_privilege('service_role', 'sellbase.notification_outbox', 'select,insert,update,delete'),
+  has_table_privilege('service_role', 'sellbase.notification_outbox', 'ALL'),
   'service role can manage queued messages'
 );
 select ok(
