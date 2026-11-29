@@ -104,13 +104,13 @@ async function sendReminders(
     ['reminder_24h_sent_at', 24],
     ['reminder_2h_sent_at', 2],
   ] as const) {
-    const candidates = await sql<{ id: string }[]>\`
+    const candidates = await sql<{ id: string }[]>`
       select id from sellbase.bookings
        where status = 'confirmed' and ${sql(column)} is null and email is not null
-         ${storeId ? sql\`and store_id = ${storeId}\` : sql\`\`}
+         ${storeId ? sql`and store_id = ${storeId}` : sql``}
          and starts_at <= now() + ${`${hours} hours`}::interval and starts_at > now()
-         ${hours === 24 ? sql\`and starts_at > now() + interval '2 hours'\` : sql\`\`}
-       order by starts_at limit 50\`;
+         ${hours === 24 ? sql`and starts_at > now() + interval '2 hours'` : sql``}
+       order by starts_at limit 50`;
     for (const candidate of candidates) {
       try {
         // Claiming the reminder and queuing its email are atomic. If rendering or
@@ -122,11 +122,11 @@ async function sendReminders(
             order_id: string | null;
             email: string | null;
             send: boolean;
-          }[]>\`
+          }[]>`
             update sellbase.bookings set ${tx(column)} = now()
              where id = ${candidate.id} and status = 'confirmed' and ${tx(column)} is null
              returning id, store_id, order_id, email::text,
-                       created_at < starts_at - ${`${hours} hours`}::interval as send\`;
+                       created_at < starts_at - ${`${hours} hours`}::interval as send`;
           if (!booking?.send || !booking.email) return;
           const [b] = await loadBookingsForEmail(tx, { bookingId: booking.id });
           if (!b) return;
@@ -367,10 +367,10 @@ async function queueNotification(
     attachments?: { filename: string; content_base64: string; content_type: string }[];
   },
 ) {
-  const [notification] = await tx<{ id: string }[]>\`
+  const [notification] = await tx<{ id: string }[]>`
     insert into sellbase.notifications (store_id, event_id, channel, "to", template)
     values (${input.storeId}, ${input.eventId}, 'email', ${input.to}, ${input.template})
-    returning id\`;
+    returning id`;
   if (!notification) throw new Error('Notification record was not created.');
   const message: NotifyMessage = {
     to: input.to,
@@ -378,9 +378,9 @@ async function queueNotification(
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     idempotency_key: `notification-${notification.id}`,
   };
-  await tx\`
+  await tx`
     insert into sellbase.notification_outbox (notification_id, store_id, order_id, payload)
-    values (${notification.id}, ${input.storeId}, ${input.orderId}, ${tx.json(message as never)})\`;
+    values (${notification.id}, ${input.storeId}, ${input.orderId}, ${tx.json(message as never)})`;
 }
 
 /**
@@ -394,12 +394,12 @@ async function deliverPendingNotifications(
   storeId?: string,
 ) {
   const { sql } = deps;
-  const candidates = await sql<{ notification_id: string; store_id: string }[]>\`
+  const candidates = await sql<{ notification_id: string; store_id: string }[]>`
     select notification_id, store_id from sellbase.notification_outbox
      where next_attempt_at <= now() and attempts < ${MAX_ATTEMPTS}
        and (locked_at is null or locked_at < now() - interval '5 minutes')
-       ${storeId ? sql\`and store_id = ${storeId}\` : sql\`\`}
-     order by next_attempt_at, created_at limit 50\`;
+       ${storeId ? sql`and store_id = ${storeId}` : sql``}
+     order by next_attempt_at, created_at limit 50`;
 
   const adapters = new Map<string, NotifyAdapter>();
   for (const candidate of candidates) {
@@ -409,13 +409,13 @@ async function deliverPendingNotifications(
       order_id: string | null;
       payload: NotifyMessage;
       attempts: number;
-    }[]>\`
+    }[]>`
       update sellbase.notification_outbox
          set locked_at = now(), attempts = attempts + 1
        where notification_id = ${candidate.notification_id}
          and next_attempt_at <= now() and attempts < ${MAX_ATTEMPTS}
          and (locked_at is null or locked_at < now() - interval '5 minutes')
-       returning notification_id, store_id, order_id, payload, attempts\`);
+       returning notification_id, store_id, order_id, payload, attempts`);
     if (!claimed) continue;
 
     try {
@@ -423,17 +423,17 @@ async function deliverPendingNotifications(
       adapters.set(claimed.store_id, adapter);
       const sent = await adapter.send(claimed.payload);
       await sql.begin(async (tx) => {
-        await tx\`
+        await tx`
           update sellbase.notifications
              set status = 'sent', provider_message_id = ${sent.provider_message_id}, error = null
-           where id = ${claimed.notification_id}\`;
-        await tx\`delete from sellbase.notification_outbox where notification_id = ${claimed.notification_id}\`;
+           where id = ${claimed.notification_id}`;
+        await tx`delete from sellbase.notification_outbox where notification_id = ${claimed.notification_id}`;
         if (claimed.order_id) {
-          await tx\`
+          await tx`
             insert into sellbase.order_events (store_id, order_id, type, message, data)
             values (${claimed.store_id}, ${claimed.order_id}, 'notification.sent',
                     ${`Email sent: ${claimed.payload.subject}`},
-                    ${tx.json({ to: claimed.payload.to, provider: adapter.id, notification_id: claimed.notification_id } as never)})\`;
+                    ${tx.json({ to: claimed.payload.to, provider: adapter.id, notification_id: claimed.notification_id } as never)})`;
         }
       });
     } catch (error) {
@@ -442,20 +442,20 @@ async function deliverPendingNotifications(
       const delayMs = Math.min(60 * 60_000, 30_000 * 2 ** (claimed.attempts - 1));
       await sql.begin(async (tx) => {
         if (terminal) {
-          await tx\`
+          await tx`
             update sellbase.notifications set status = 'failed', error = ${message}
-             where id = ${claimed.notification_id}\`;
-          await tx\`delete from sellbase.notification_outbox where notification_id = ${claimed.notification_id}\`;
+             where id = ${claimed.notification_id}`;
+          await tx`delete from sellbase.notification_outbox where notification_id = ${claimed.notification_id}`;
         } else {
-          await tx\`
+          await tx`
             update sellbase.notifications set error = ${message}
-             where id = ${claimed.notification_id}\`;
-          await tx\`
+             where id = ${claimed.notification_id}`;
+          await tx`
             update sellbase.notification_outbox
                set locked_at = null,
                    next_attempt_at = now() + (${delayMs}::text || ' milliseconds')::interval,
                    last_error = ${message}
-             where notification_id = ${claimed.notification_id}\`;
+             where notification_id = ${claimed.notification_id}`;
         }
       });
       summary.failed += 1;
