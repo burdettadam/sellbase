@@ -36,19 +36,19 @@ describe('outbox job claims and retries', () => {
   it('records notification factory failures without blocking events that do not send email', async () => {
     const s = await createTestStore();
     const eventId = await notificationEvent(s);
-    const [other] = await sql<{ id: string }[]>\`
+    const [other] = await sql<{ id: string }[]>`
       insert into sellbase.events (store_id, type, entity)
-      values (${s.storeId}, 'product.updated', 'product') returning id\`;
+      values (${s.storeId}, 'product.updated', 'product') returning id`;
     const original = s.deps.notify;
     s.deps.notify = async () => { throw new Error('Notification configuration unavailable'); };
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 2, failed: 1 });
     expect(await eventState(eventId)).toEqual({ attempts: 1, last_error: null, processed: true });
     expect(await eventState(other!.id)).toMatchObject({ attempts: 1, processed: true });
-    const [queued] = await sql<{ id: string }[]>\`
-      select id from sellbase.notifications where event_id = ${eventId}\`;
+    const [queued] = await sql<{ id: string }[]>`
+      select id from sellbase.notifications where event_id = ${eventId}`;
     expect(queued).toBeDefined();
     s.deps.notify = original;
-    await sql\`update sellbase.notification_outbox set next_attempt_at = now() where store_id = ${s.storeId}\`;
+    await sql`update sellbase.notification_outbox set next_attempt_at = now() where store_id = ${s.storeId}`;
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 0, failed: 0 });
     expect(await eventState(eventId)).toEqual({ attempts: 1, last_error: null, processed: true });
     expect(s.emails).toHaveLength(1);
@@ -220,15 +220,15 @@ describe('outbox job claims and retries', () => {
     });
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 1, failed: 1 });
     expect(await eventState(eventId)).toEqual({ attempts: 1, last_error: null, processed: true });
-    const [queued] = await sql<{ id: string }[]>\`
-      select id from sellbase.notifications where event_id = ${eventId}\`;
+    const [queued] = await sql<{ id: string }[]>`
+      select id from sellbase.notifications where event_id = ${eventId}`;
     expect(queued).toBeDefined();
-    await sql\`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}\`;
+    await sql`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}`;
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 0, failed: 0 });
     expect(await eventState(eventId)).toEqual({ attempts: 1, last_error: null, processed: true });
     expect(keys).toEqual([`notification-${queued!.id}`, `notification-${queued!.id}`]);
     expect(s.emails).toHaveLength(1);
-    expect(await sql\`select status from sellbase.notifications where event_id = ${eventId}\`).toEqual([{ status: 'sent' }]);
+    expect(await sql`select status from sellbase.notifications where event_id = ${eventId}`).toEqual([{ status: 'sent' }]);
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 0, failed: 0 });
   });
 
@@ -242,14 +242,14 @@ describe('outbox job claims and retries', () => {
       async send() { calls += 1; throw new Error('provider unavailable'); },
     });
     for (let attempt = 1; attempt <= 8; attempt += 1) {
-      if (attempt > 1) await sql\`update sellbase.notification_outbox set next_attempt_at = now() where store_id = ${s.storeId}\`;
+      if (attempt > 1) await sql`update sellbase.notification_outbox set next_attempt_at = now() where store_id = ${s.storeId}`;
       expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: attempt === 1 ? 1 : 0, failed: 1 });
     }
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 0, failed: 0 });
     expect(calls).toBe(8);
     expect(await eventState(eventId)).toEqual({ attempts: 1, last_error: null, processed: true });
-    expect(await sql\`select status, error from sellbase.notifications where event_id = ${eventId}\`).toEqual([{ status: 'failed', error: 'provider unavailable' }]);
-    expect(await sql\`select notification_id from sellbase.notification_outbox where store_id = ${s.storeId}\`).toHaveLength(0);
+    expect(await sql`select status, error from sellbase.notifications where event_id = ${eventId}`).toEqual([{ status: 'failed', error: 'provider unavailable' }]);
+    expect(await sql`select notification_id from sellbase.notification_outbox where store_id = ${s.storeId}`).toHaveLength(0);
   });
 
   it('recovers after a provider accepted the email but the response was lost', async () => {
@@ -272,9 +272,9 @@ describe('outbox job claims and retries', () => {
       },
     });
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 1, failed: 1 });
-    const [queued] = await sql<{ id: string }[]>\`
-      select id from sellbase.notifications where event_id = ${eventId}\`;
-    await sql\`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}\`;
+    const [queued] = await sql<{ id: string }[]>`
+      select id from sellbase.notifications where event_id = ${eventId}`;
+    await sql`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}`;
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 0, failed: 0 });
     expect(keys).toEqual([`notification-${queued!.id}`, `notification-${queued!.id}`]);
     expect(s.emails).toHaveLength(1);
@@ -283,17 +283,17 @@ describe('outbox job claims and retries', () => {
 
   it('marks an abandoned final-attempt lease failed after a worker crash', async () => {
     const s = await createTestStore();
-    const [notification] = await sql<{ id: string }[]>\`
+    const [notification] = await sql<{ id: string }[]>`
       insert into sellbase.notifications (store_id, channel, "to", template)
-      values (${s.storeId}, 'email', 'buyer@test.dev', 'order_confirmation') returning id\`;
-    await sql\`
+      values (${s.storeId}, 'email', 'buyer@test.dev', 'order_confirmation') returning id`;
+    await sql`
       insert into sellbase.notification_outbox (notification_id, store_id, payload, attempts, next_attempt_at, locked_at)
       values (${notification!.id}, ${s.storeId},
         ${sql.json({ to: 'buyer@test.dev', subject: 'Order confirmation', html: '<p>Order received</p>', text: 'Order received', idempotency_key: `notification-${notification!.id}` })},
-        8, now() - interval '6 minutes', now() - interval '6 minutes')\`;
+        8, now() - interval '6 minutes', now() - interval '6 minutes')`;
     expect(await runJobs(s.deps, { storeId: s.storeId })).toMatchObject({ processed: 0, failed: 1 });
-    expect(await sql\`select status, error from sellbase.notifications where id = ${notification!.id}\`).toEqual([{ status: 'failed', error: 'Delivery worker stopped after the final attempt.' }]);
-    expect(await sql\`select notification_id from sellbase.notification_outbox where notification_id = ${notification!.id}\`).toHaveLength(0);
+    expect(await sql`select status, error from sellbase.notifications where id = ${notification!.id}`).toEqual([{ status: 'failed', error: 'Delivery worker stopped after the final attempt.' }]);
+    expect(await sql`select notification_id from sellbase.notification_outbox where notification_id = ${notification!.id}`).toHaveLength(0);
     expect(s.emails).toHaveLength(0);
   });
 
