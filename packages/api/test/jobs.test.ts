@@ -11,20 +11,20 @@ function gate() {
 }
 
 async function notificationEvent(store: TestStore) {
-  const [order] = await sql<{ id: string }[]>\`
+  const [order] = await sql<{ id: string }[]>`
     insert into sellbase.orders (store_id, number, email, currency, subtotal_amount, total_amount)
-    values (${store.storeId}, 1, 'buyer@test.dev', 'MXN', 1000, 1000) returning id\`;
-  const [event] = await sql<{ id: string }[]>\`
+    values (${store.storeId}, 1, 'buyer@test.dev', 'MXN', 1000, 1000) returning id`;
+  const [event] = await sql<{ id: string }[]>`
     insert into sellbase.events (store_id, type, entity, entity_id, created_at)
     values (${store.storeId}, 'notification.requested', 'order', ${order!.id}, now() - interval '1 minute')
-    returning id\`;
+    returning id`;
   return event!.id;
 }
 
 async function eventState(id: string) {
-  const [row] = await sql<{ attempts: number; last_error: string | null; processed: boolean }[]>\`
+  const [row] = await sql<{ attempts: number; last_error: string | null; processed: boolean }[]>`
     select attempts, last_error, processed_at is not null as processed
-      from sellbase.events where id = ${id}\`;
+      from sellbase.events where id = ${id}`;
   return row;
 }
 
@@ -60,21 +60,21 @@ describe('durable notification outbox', () => {
       last_error: null,
       processed: true,
     });
-    const [queued] = await sql<{ id: string }[]>\`
-      select id from sellbase.notifications where event_id = ${eventId}\`;
+    const [queued] = await sql<{ id: string }[]>`
+      select id from sellbase.notifications where event_id = ${eventId}`;
     expect(queued).toBeDefined();
-    expect(await sql\`select notification_id from sellbase.notification_outbox where notification_id = ${queued!.id}\`).toHaveLength(1);
+    expect(await sql`select notification_id from sellbase.notification_outbox where notification_id = ${queued!.id}`).toHaveLength(1);
 
-    await sql\`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}\`;
+    await sql`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}`;
     expect(await runJobs(store.deps, { storeId: store.storeId })).toMatchObject({
       processed: 0,
       failed: 0,
     });
     expect(keys).toEqual([`notification-${queued!.id}`, `notification-${queued!.id}`]);
     expect(store.emails).toHaveLength(1);
-    expect(await sql\`select notification_id from sellbase.notification_outbox where notification_id = ${queued!.id}\`).toHaveLength(0);
-    const [sent] = await sql<{ status: string; error: string | null }[]>\`
-      select status, error from sellbase.notifications where id = ${queued!.id}\`;
+    expect(await sql`select notification_id from sellbase.notification_outbox where notification_id = ${queued!.id}`).toHaveLength(0);
+    const [sent] = await sql<{ status: string; error: string | null }[]>`
+      select status, error from sellbase.notifications where id = ${queued!.id}`;
     expect(sent).toEqual({ status: 'sent', error: null });
   });
 
@@ -102,9 +102,9 @@ describe('durable notification outbox', () => {
       processed: 1,
       failed: 1,
     });
-    const [queued] = await sql<{ id: string }[]>\`
-      select id from sellbase.notifications where event_id = ${eventId}\`;
-    await sql\`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}\`;
+    const [queued] = await sql<{ id: string }[]>`
+      select id from sellbase.notifications where event_id = ${eventId}`;
+    await sql`update sellbase.notification_outbox set next_attempt_at = now() where notification_id = ${queued!.id}`;
     expect(await runJobs(store.deps, { storeId: store.storeId })).toMatchObject({
       processed: 0,
       failed: 0,
@@ -161,7 +161,7 @@ describe('durable notification outbox', () => {
             factories += 1;
             if (factories === 3) ready.release();
             await ready.promise;
-            await pool\`select id from sellbase.stores where id = ${id}\`;
+            await pool`select id from sellbase.stores where id = ${id}`;
             return provider;
           },
         },
@@ -205,7 +205,7 @@ describe('durable notification outbox', () => {
 
     for (let attempt = 1; attempt <= 8; attempt += 1) {
       if (attempt > 1)
-        await sql\`update sellbase.notification_outbox set next_attempt_at = now()\`;
+        await sql`update sellbase.notification_outbox set next_attempt_at = now()`;
       expect(await runJobs(store.deps, { storeId: store.storeId })).toMatchObject({
         processed: attempt === 1 ? 1 : 0,
         failed: 1,
@@ -217,9 +217,9 @@ describe('durable notification outbox', () => {
     });
     expect(calls).toBe(8);
     expect(await eventState(eventId)).toMatchObject({ attempts: 1, processed: true });
-    const [failed] = await sql<{ status: string; error: string }[]>\`
-      select status, error from sellbase.notifications where event_id = ${eventId}\`;
+    const [failed] = await sql<{ status: string; error: string }[]>`
+      select status, error from sellbase.notifications where event_id = ${eventId}`;
     expect(failed).toEqual({ status: 'failed', error: 'provider unavailable' });
-    expect(await sql\`select notification_id from sellbase.notification_outbox\`).toHaveLength(0);
+    expect(await sql`select notification_id from sellbase.notification_outbox`).toHaveLength(0);
   });
 });
