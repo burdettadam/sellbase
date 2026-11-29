@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select plan(7);
+select plan(8);
 
 select has_table('sellbase', 'notification_outbox', 'durable notification queue exists');
 select ok(
@@ -27,6 +27,11 @@ select ok(
 select ok(
   exists (select 1 from sellbase.schema_version where version = '0012'),
   'schema version records durable notification outbox migration'
+);
+
+select ok(
+  position('notification_outbox' in pg_get_functiondef('sellbase.invoke_jobs()'::regprocedure)) > 0,
+  'scheduled job wake-up includes due and abandoned notification outbox rows'
 );
 
 select * from finish();
