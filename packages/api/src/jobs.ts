@@ -393,16 +393,18 @@ async function deliverPendingNotifications(
   const { sql } = deps;
   // A process can die after claiming its final allowed attempt. Once that lease
   // expires, surface the exhausted notification as failed instead of leaving it pending.
-  const abandoned = await sql<{ notification_id: string }[]>`
-    select notification_id from sellbase.notification_outbox
+  const abandoned = await sql<{ notification_id: string; store_id: string }[]>\`
+    select notification_id, store_id from sellbase.notification_outbox
      where attempts >= ${MAX_ATTEMPTS}
        and locked_at < now() - interval '5 minutes'
-     order by locked_at limit 50`;
+       ${storeId ? sql\`and store_id = ${storeId}\` : sql\`\`}
+     order by locked_at limit 50\`;
   for (const row of abandoned) {
     const finalized = await sql.begin(async (tx) => {
       const [locked] = await tx<{ notification_id: string }[]>`
         select notification_id from sellbase.notification_outbox
          where notification_id = ${row.notification_id}
+           and store_id = ${row.store_id}
            and attempts >= ${MAX_ATTEMPTS}
            and locked_at < now() - interval '5 minutes'
          for update`;
