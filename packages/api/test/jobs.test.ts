@@ -222,4 +222,42 @@ describe('durable notification outbox', () => {
     expect(failed).toEqual({ status: 'failed', error: 'provider unavailable' });
     expect(await sql`select notification_id from sellbase.notification_outbox`).toHaveLength(0);
   });
+  it('marks an abandoned final-attempt lease failed after a worker crash', async () => {
+    const store = await createTestStore();
+    const [notification] = await sql<{ id: string }[]>\`
+      insert into sellbase.notifications (store_id, channel, "to", template)
+      values (${store.storeId}, 'email', 'buyer@test.dev', 'order_confirmation')
+      returning id\`;
+    await sql\`
+      insert into sellbase.notification_outbox
+        (notification_id, store_id, payload, attempts, next_attempt_at, locked_at)
+      values (
+        ${notification!.id},
+        ${store.storeId},
+        ${sql.json({
+          to: 'buyer@test.dev',
+          subject: 'Order confirmation',
+          html: '<p>Order received</p>',
+          text: 'Order received',
+          idempotency_key: `notification-${notification!.id}`,
+        })},
+        8,
+        now() - interval '6 minutes',
+        now() - interval '6 minutes'
+      )\`;
+
+    expect(await runJobs(store.deps, { storeId: store.storeId })).toMatchObject({
+      processed: 0,
+      failed: 1,
+    });
+    const [failed] = await sql<{ status: string; error: string | null }[]>\`
+      select status, error from sellbase.notifications where id = ${notification!.id}\`;
+    expect(failed).toEqual({
+      status: 'failed',
+      error: 'Delivery worker stopped after the final attempt.',
+    });
+    expect(await sql\`select notification_id from sellbase.notification_outbox where notification_id = ${notification!.id}\`).toHaveLength(0);
+    expect(store.emails).toHaveLength(0);
+  });
+
 });
