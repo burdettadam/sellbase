@@ -243,6 +243,13 @@ describe('stripePayments', () => {
     expect(calls[0]?.headers['idempotency-key']).toBe('sess-1');
   });
 
+  it('omits the receipt email when a checkout has no customer email', async () => {
+    calls.length = 0;
+    await adapter.createCheckout({ ...baseInput, email: '' });
+    const form = new URLSearchParams(calls[0]?.body);
+    expect(form.has('payment_intent_data[receipt_email]')).toBe(false);
+  });
+
   it('maps checkout events', () => {
     const object = {
       id: 'cs_1',
