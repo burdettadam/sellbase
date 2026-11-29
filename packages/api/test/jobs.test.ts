@@ -265,4 +265,21 @@ describe('outbox job claims and retries', () => {
   });
 
 
+  it('does not finalize another store's exhausted notification lease', async () => {
+    const owner = await createTestStore();
+    const other = await createTestStore();
+    const [notification] = await sql<{ id: string }[]>\`
+      insert into sellbase.notifications (store_id, channel, "to", template)
+      values (${other.storeId}, 'email', 'buyer@test.dev', 'order_confirmation') returning id\`;
+    await sql\`
+      insert into sellbase.notification_outbox (notification_id, store_id, payload, attempts, next_attempt_at, locked_at)
+      values (${notification!.id}, ${other.storeId},
+        ${sql.json({ to: 'buyer@test.dev', subject: 'Order confirmation', html: '<p>Order received</p>', text: 'Order received', idempotency_key: `notification-${notification!.id}` })},
+        8, now() - interval '6 minutes', now() - interval '6 minutes')\`;
+
+    expect(await runJobs(owner.deps, { storeId: owner.storeId })).toMatchObject({ processed: 0, failed: 0 });
+    expect(await sql\`select status from sellbase.notifications where id = ${notification!.id}\`).toEqual([{ status: 'pending' }]);
+    expect(await sql\`select notification_id from sellbase.notification_outbox where notification_id = ${notification!.id}\`).toHaveLength(1);
+  });
+
 });
