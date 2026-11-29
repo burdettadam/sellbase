@@ -142,67 +142,34 @@ describe('outbox job claims and retries', () => {
     expect(s.emails).toHaveLength(1);
   });
 
-  it('does not process a candidate that exhausted its retries after the list was read', async () => {
+  it('commits all candidate business events before starting provider delivery', async () => {
     const s = await createTestStore();
-    await notificationEvent(s);
-    const [later] = await sql<{ id: string }[]>`
-      insert into sellbase.events (store_id, type, entity, attempts)
-      values (${s.storeId}, 'product.updated', 'product', 7) returning id`;
-    const entered = gate();
-    const release = gate();
-    const notify = await s.deps.notify(s.storeId);
-    s.deps.notify = async () => ({
-      ...notify,
-      async send(message) {
-        entered.release();
-        await release.promise;
-        return notify.send(message);
-      },
-    });
-
-    const worker = runJobs(s.deps, { storeId: s.storeId });
-    try {
-      await entered.promise;
-      // Another worker finished the final attempt while this worker handled an earlier event.
-      await sql`update sellbase.events set attempts = 8, last_error = 'final failure' where id = ${later!.id}`;
-    } finally {
-      release.release();
-    }
-    expect(await worker).toMatchObject({ processed: 1, failed: 0 });
-    expect(await eventState(later!.id)).toEqual({
-      attempts: 8,
-      last_error: 'final failure',
-      processed: false,
-    });
-  });
-
-  it('does not count an event completed after the candidate list was read', async () => {
-    const s = await createTestStore();
-    await notificationEvent(s);
-    const [later] = await sql<{ id: string }[]>`
+    const eventId = await notificationEvent(s);
+    const [other] = await sql<{ id: string }[]>\`
       insert into sellbase.events (store_id, type, entity)
-      values (${s.storeId}, 'product.updated', 'product') returning id`;
+      values (${s.storeId}, 'product.updated', 'product') returning id\`;
     const entered = gate();
     const release = gate();
-    const notify = await s.deps.notify(s.storeId);
+    const provider = await s.deps.notify(s.storeId);
     s.deps.notify = async () => ({
-      ...notify,
+      ...provider,
       async send(message) {
         entered.release();
         await release.promise;
-        return notify.send(message);
+        return provider.send(message);
       },
     });
 
     const worker = runJobs(s.deps, { storeId: s.storeId });
     try {
       await entered.promise;
-      await sql`update sellbase.events set processed_at = now(), attempts = 1 where id = ${later!.id}`;
+      expect(await eventState(eventId)).toMatchObject({ attempts: 1, processed: true });
+      expect(await eventState(other!.id)).toMatchObject({ attempts: 1, processed: true });
     } finally {
       release.release();
     }
-    expect(await worker).toMatchObject({ processed: 1, failed: 0 });
-    expect(await eventState(later!.id)).toEqual({ attempts: 1, last_error: null, processed: true });
+    expect(await worker).toMatchObject({ processed: 2, failed: 0 });
+    expect(s.emails).toHaveLength(1);
   });
 
   it('commits the event and retries a durable notification with the same provider idempotency key', async () => {
