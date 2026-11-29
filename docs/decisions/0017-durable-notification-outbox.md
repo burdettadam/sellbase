@@ -23,7 +23,7 @@ A worker crash leaves a lease that becomes reclaimable after five minutes. The p
 
 ## Delivery guarantees and limits
 
-This is durable, at-least-once delivery with provider idempotency, not a universal exactly-once guarantee. A provider may have a finite idempotency retention window; the stable key protects the ambiguous send/acknowledgement window while the provider retains that key. A terminal failure remains visible for operator action.
+This is durable, at-least-once delivery with provider idempotency, not a universal exactly-once guarantee. Resend documents a 24-hour idempotency-key retention window; the bounded exponential retry schedule is designed to remain within that window. A prolonged provider outage, a worker that remains unavailable beyond the retention window, or a future adapter with weaker idempotency can still permit a duplicate after an ambiguous send. A terminal failure remains visible for operator action. See [Resend's idempotency-key behavior](https://resend.com/changelog/idempotency-keys).
 
 The rendered payload is a snapshot. Digital download links and calendar attachments may have their own expiration rules; retries must not be mistaken for renewed grants. A future change should refresh expiring digital access safely rather than silently extending a customer's entitlement.
 
