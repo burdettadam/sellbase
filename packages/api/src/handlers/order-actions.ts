@@ -28,6 +28,18 @@ async function lockOrder(tx: TransactionSql, storeId: string, id: string): Promi
   return order;
 }
 
+function assertCancellable(order: Pick<OrderRow, 'status' | 'number'>) {
+  if (order.status !== 'open' && order.status !== 'pending_payment') {
+    throw sellbaseError(
+      'INVALID_TRANSITION',
+      `Order #${order.number} is ${order.status} and cannot be cancelled.`,
+      order.status === 'completed'
+        ? 'Refund it instead (order_refund).'
+        : 'It is already cancelled.',
+    );
+  }
+}
+
 async function timeline(
   tx: TransactionSql,
   order: OrderRow,
@@ -413,15 +425,7 @@ export function registerOrderActions(app: Hono, deps: Deps, options: AppOptions)
     const [current] = await sql<{ status: string; number: number; refundable: number }[]>`
       select status, number, amount_paid - amount_refunded as refundable from sellbase.orders where id = ${params.id} and store_id = ${storeId}`;
     if (!current) throw notFound('Order', params.id, 'Search orders with GET /orders.');
-    if (current.status !== 'open' && current.status !== 'pending_payment') {
-      throw sellbaseError(
-        'INVALID_TRANSITION',
-        `Order #${current.number} is ${current.status} and cannot be cancelled.`,
-        current.status === 'completed'
-          ? 'Refund it instead (order_refund).'
-          : 'It is already cancelled.',
-      );
-    }
+    assertCancellable(current);
     let refunded = 0;
     if (body.refund && current.refundable > 0) {
       authorize(actor, { kind: 'staff', scope: 'refunds:write' });
@@ -437,6 +441,8 @@ export function registerOrderActions(app: Hono, deps: Deps, options: AppOptions)
     }
     await sql.begin(async (tx) => {
       const order = await lockOrder(tx, storeId, params.id);
+      // Another request may have cancelled the order after the early status check.
+      assertCancellable(order);
       if (body.restock) {
         const lines = await tx<{ variant_id: string; remaining: number }[]>`
           select variant_id, quantity - fulfilled_quantity as remaining from sellbase.order_items

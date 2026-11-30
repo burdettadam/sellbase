@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Concurrent cancellation:** cancellation rechecks eligibility while holding the order lock, so concurrent requests with different keys cannot restock or record the same cancellation twice. A stale request receives the existing HTTP 409 `INVALID_TRANSITION` response; replaying the successful request with its original idempotency key still returns its stored result. Redeploy the API function to apply this change; no migration is needed.
+
 - **Edge API startup:** the API resolves its existing store lookup before serving requests, so the first database connection is initialized during module startup. A failed lookup remains uncached and normal requests can retry; uninitialized stores can still serve OpenAPI and CORS after the startup attempt settles. Redeploy the API function to apply this change; no migration is needed.
 
 - **Refund payment capacity:** refunds select the payment with the largest remaining amount after its successful refunds, using payment ID to break ties. An exhausted charge no longer hides another usable payment. Requests that need multiple provider refunds are rejected before a refund claim or provider call.

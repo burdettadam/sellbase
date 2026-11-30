@@ -1,5 +1,6 @@
+import { API_TOKEN_AUTH_SCHEME } from '@sellbase/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { runJobs } from '../src/index.js';
+import { createApiApp, runJobs } from '../src/index.js';
 import { createTestStore, sendWebhook, sql, type TestStore } from './helpers.js';
 
 let s: TestStore;
@@ -220,6 +221,130 @@ describe('refund', () => {
 });
 
 describe('cancel', () => {
+  it('rejects a stale concurrent cancellation before restocking twice', async () => {
+    const before = await stock();
+    const { id } = await paidOrder();
+    expect(await stock()).toBe(before - 3);
+
+    function gate() {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    }
+
+    const entered = [gate(), gate()];
+    const proceed = [gate(), gate()];
+    let transactions = 0;
+    // refund:false leaves one business transaction per request. Pause after each
+    // early status check, then run the real SQL transaction and SELECT FOR UPDATE.
+    const gatedSql = new Proxy(sql, {
+      get(target, property, receiver) {
+        if (property !== 'begin') return Reflect.get(target, property, receiver) as unknown;
+        return async (...args: unknown[]) => {
+          const index = transactions++;
+          const ready = entered[index];
+          const next = proceed[index];
+          if (!ready || !next) throw new Error('Unexpected cancellation transaction');
+          ready.release();
+          await next.promise;
+          return Reflect.apply(target.begin, target, args) as Promise<unknown>;
+        };
+      },
+    });
+    const api = createApiApp(
+      { ...s.deps, sql: gatedSql },
+      { validateResponses: true, rateLimitPerMinute: 10_000 },
+    );
+    const firstKey = crypto.randomUUID();
+    const secondKey = crypto.randomUUID();
+    const cancel = (key: string, reason: string) =>
+      Promise.resolve(
+        api.request(`/sellbase-api/v1/orders/${id}/cancel`, {
+          method: 'POST',
+          headers: {
+            authorization: `${API_TOKEN_AUTH_SCHEME} ${token}`,
+            'content-type': 'application/json',
+            'Idempotency-Key': key,
+          },
+          body: JSON.stringify({
+            reason,
+            restock: true,
+            refund: false,
+            notify_customer: false,
+            confirm: true,
+          }),
+        }),
+      );
+    // Fail promptly if a response bypasses the expected transaction gate.
+    const reached = (ready: Promise<void>, response: Promise<Response>) =>
+      Promise.race([
+        ready,
+        response.then((res) => {
+          throw new Error(`Cancellation returned ${res.status} before its transaction gate`);
+        }),
+      ]);
+    const requests: Promise<Response>[] = [];
+    try {
+      const first = cancel(firstKey, 'First cancellation');
+      requests.push(first);
+      await reached(entered[0]!.promise, first);
+      const second = cancel(secondKey, 'Stale cancellation');
+      requests.push(second);
+      await reached(entered[1]!.promise, second);
+      expect(transactions).toBe(2);
+      const [initial] = await sql<{ status: string }[]>`
+        select status from sellbase.orders where id = ${id}`;
+      expect(initial?.status).toBe('open');
+
+      proceed[0]!.release();
+      const firstResponse = await first;
+      const firstBody = (await firstResponse.json()) as { status: string };
+      expect(firstResponse.status, JSON.stringify(firstBody)).toBe(200);
+      expect(firstBody.status).toBe('cancelled');
+      expect(await stock()).toBe(before);
+      const [committed] = await sql<{ status: string; cancel_reason: string }[]>`
+        select status, cancel_reason from sellbase.orders where id = ${id}`;
+      expect(committed).toEqual({
+        status: 'cancelled',
+        cancel_reason: 'First cancellation',
+      });
+
+      // Both prechecks saw open; the second transaction now locks cancelled.
+      proceed[1]!.release();
+      const secondResponse = await second;
+      const secondBody = (await secondResponse.json()) as {
+        error?: { code: string };
+      };
+      expect.soft(secondResponse.status, JSON.stringify(secondBody)).toBe(409);
+      expect.soft(secondBody.error?.code).toBe('INVALID_TRANSITION');
+
+      const replay = await cancel(firstKey, 'First cancellation');
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual(firstBody);
+      expect(transactions).toBe(2);
+      expect.soft(await stock()).toBe(before);
+      const [finalOrder] = await sql<{ status: string; cancel_reason: string }[]>`
+        select status, cancel_reason from sellbase.orders where id = ${id}`;
+      expect.soft(finalOrder).toEqual(committed);
+      const [effects] = await sql<{ timeline: number; audit: number; events: number }[]>`
+        select
+          (select count(*)::int from sellbase.order_events
+            where order_id = ${id} and type = 'order.cancelled') as timeline,
+          (select count(*)::int from sellbase.audit_log
+            where entity = 'order' and entity_id = ${id}
+              and action = 'order.cancelled') as audit,
+          (select count(*)::int from sellbase.events
+            where entity = 'order' and entity_id = ${id}
+              and type = 'order.cancelled') as events`;
+      expect.soft(effects).toEqual({ timeline: 1, audit: 1, events: 1 });
+    } finally {
+      for (const next of proceed) next.release();
+      await Promise.allSettled(requests);
+    }
+  });
+
   it('cancels with refund and restock, revokes downloads and emails the customer', async () => {
     const before = await stock();
     const { id, total } = await paidOrder();
