@@ -42,9 +42,12 @@ after a successful provider operation followed by a database failure belong in
 that follow-up. Stripe can prune idempotency keys after 24 hours, so replaying an
 old unresolved request with the same key is not sufficient evidence of safety.
 
-Refund allocation across multiple payments is also unchanged: the current
-handler selects one payment. Deposit-plus-balance orders therefore still need
-a separate allocation design before full multi-payment refunds are supported.
+Refunds still issue one provider request at a time. The bounded
+[payment-capacity correction](refund-payment-capacity.md) subtracts successful
+refunds per payment and rejects a request that no single payment can cover,
+before creating a claim or contacting the provider. Deposit-plus-balance orders
+still need a durable allocation/operation design before automatic full
+multi-payment refunds are supported. See [ADR 0022](../decisions/0022-refund-payment-capacity.md).
 
 ## Verification
 

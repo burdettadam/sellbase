@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Refund payment capacity:** refunds select the payment with the largest remaining amount after its successful refunds, using payment ID to break ties. An exhausted charge no longer hides another usable payment. Requests that need multiple provider refunds are rejected before a refund claim or provider call.
+
 - **Immediate notifications:** first confirmations and booking notices remain deliverable after the database clock moves backwards. Explicit future first-delivery schedules, retry backoff and active worker leases retain their waiting rules.
 
 - **Order payment links:** balance and manual-order payments must match a stored issued provider session, order, exact amount and currency. Consumption references the existing payment ledger and rejects unrelated payment IDs; partial links and delayed valid completions remain supported.
@@ -24,6 +26,8 @@
 - **shadcn registry:** `npx shadcn add https://jlgavel011.github.io/sellbase/r/store.json`, or one component at a time.
 
 ### What your agent should review
+
+- For orders paid in parts, keep each confirmed refund request within `max_payment_refundable` reported by a capacity error. Automatic multi-payment batches remain unsupported; cancellation with an unsupported full refund now fails before restocking. Reconcile pending/ambiguous refunds before trying again. No migration is required for this correction. See [refund payment capacity](docs/decisions/0022-refund-payment-capacity.md).
 
 - Apply migration **0015** with the matching API and jobs worker code so immediate initial notification delivery and scheduler wake-up share the same clock-regression rule. Schema version `0015` is required by the doctor. Retry delays, active leases and provider idempotency are unchanged. See [immediate notification delivery](docs/decisions/0021-immediate-notification-delivery.md).
 

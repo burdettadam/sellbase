@@ -100,16 +100,32 @@ export async function refundOrder(
         { refundable },
       );
     }
-    const [payment] = await tx<{ id: string; provider_payment_id: string }[]>`
-      select id, provider_payment_id from sellbase.payments
-       where order_id = ${order.id} and status = 'succeeded' and provider_payment_id is not null
-       order by amount desc limit 1`;
+    const [payment] = await tx<{ id: string; provider_payment_id: string; refundable: number }[]>`
+      select p.id, p.provider_payment_id,
+             greatest(p.amount - coalesce(sum(r.amount), 0), 0)::bigint as refundable
+        from sellbase.payments p
+        left join sellbase.refunds r on r.payment_id = p.id and r.status = 'succeeded'
+       where p.order_id = ${order.id} and p.status = 'succeeded' and p.provider_payment_id is not null
+       group by p.id, p.provider_payment_id, p.amount
+       order by refundable desc, p.id limit 1`;
     if (!payment)
       throw sellbaseError(
         'VALIDATION_ERROR',
         'This order has no provider payment to refund.',
         'Refund it outside Sellbase and add a note.',
       );
+    // One durable claim protects one provider request. Do not send an order-wide
+    // amount against a smaller charge or introduce an untracked multi-call refund.
+    if (value > payment.refundable) {
+      throw sellbaseError(
+        'VALIDATION_ERROR',
+        `Only ${formatMoney(payment.refundable, order.currency)} can be refunded from a single payment on this order.`,
+        payment.refundable > 0
+          ? `Send amount ≤ ${payment.refundable} (minor units) using separate confirmed requests; automatic refunds across multiple payments are not supported.`
+          : 'No provider payment has recorded refundable capacity. Reconcile the remaining payments before requesting another refund.',
+        { requested_amount: value, refundable, max_payment_refundable: payment.refundable },
+      );
+    }
     const { actor_id } = actorRef(actor);
     const [row] = await tx<{ id: string }[]>`
       insert into sellbase.refunds (store_id, payment_id, amount, reason, status, created_by)
