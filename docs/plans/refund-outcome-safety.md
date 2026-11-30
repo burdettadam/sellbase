@@ -37,8 +37,10 @@ delete the pending record or treat a timeout as proof that no refund occurred.
 There is not yet an admin/API action that reconciles a later provider outcome
 into local totals and emits the corresponding event exactly once.
 
-Durable request linkage, provider retrieval/webhook reconciliation, and recovery
-after a successful provider operation followed by a database failure belong in
+The [request-recovery correction](refund-request-recovery.md) adds durable request
+linkage for new keyed refunds and recovers successful local ledger commits after
+HTTP response loss. Provider retrieval/webhook reconciliation and recovery after
+a successful provider operation followed by a failed ledger commit remain in
 that follow-up. Stripe can prune idempotency keys after 24 hours, so replaying an
 old unresolved request with the same key is not sufficient evidence of safety.
 

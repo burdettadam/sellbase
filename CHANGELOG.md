@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Refund request recovery:** keyed refunds retain their original operation after a lost HTTP response. Successful replays do not call the provider again, changed bodies conflict, and pending/failed outcomes keep their binding. Cancellation retries retain a refund that committed before their cancellation transaction failed. Migration 0016 must precede the API rollout.
+
 - **Edge webhook startup:** payment webhooks resolve their existing store lookup during module initialization, before serving requests. Failed lookups remain uncached so requests can retry after installation or recovery, and caught startup errors are not logged. Initial responses, including unsigned rejections, wait for that startup attempt to settle. Redeploy the webhook function to apply this change; no migration is needed.
 
 - **Concurrent cancellation:** cancellation rechecks eligibility while holding the order lock, so concurrent requests with different keys cannot restock or record the same cancellation twice. A stale request receives the existing HTTP 409 `INVALID_TRANSITION` response; replaying the successful request with its original idempotency key still returns its stored result. Redeploy the API function to apply this change; no migration is needed.

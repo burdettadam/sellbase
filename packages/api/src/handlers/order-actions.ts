@@ -1,11 +1,11 @@
 import { derivePaymentStatus, formatMoney, routes, sellbaseError } from '@sellbase/core';
 import type { Hono } from 'hono';
-import type { TransactionSql } from 'postgres';
-import { actorRef, authorize, type Actor } from '../auth.js';
+import type { Sql, TransactionSql } from 'postgres';
+import { actorRef, authorize, sha256Hex, type Actor } from '../auth.js';
 import type { Deps } from '../deps.js';
 import { notFound } from '../errors.js';
 import { refreshOrderStatus } from '../fulfillment.js';
-import { register, type AppOptions } from '../http.js';
+import { register, type AppOptions, type RequestIdentity } from '../http.js';
 import { kickJobs } from '../jobs.js';
 import { loadOrderDetail } from './orders.js';
 
@@ -57,6 +57,59 @@ async function timeline(
     values (${order.store_id}, ${actor_type}, ${actor_id}, ${type}, 'order', ${order.id}, ${tx.json(data as never)})`;
 }
 
+interface RefundRequest {
+  keyHash: string;
+  bodyHash: string;
+}
+
+async function refundRequest(identity: RequestIdentity | undefined): Promise<RefundRequest | null> {
+  if (!identity) return null;
+  return {
+    keyHash: await sha256Hex(JSON.stringify([identity.scope, identity.key])),
+    bodyHash: identity.requestHash,
+  };
+}
+
+/** Read the durable operation, independently of the HTTP response cache. */
+async function replayRefund(
+  sql: Sql | TransactionSql,
+  storeId: string,
+  orderId: string,
+  request: RefundRequest | null,
+): Promise<number | undefined> {
+  if (!request) return undefined;
+  const [bound] = await sql<
+    { id: string; amount: number; status: string; request_body_hash: string }[]
+  >`
+    select r.id, r.amount, r.status, r.request_body_hash
+      from sellbase.refunds r join sellbase.payments p on p.id = r.payment_id
+     where r.store_id = ${storeId} and p.order_id = ${orderId}
+       and r.request_key_hash = ${request.keyHash}`;
+  if (!bound) return undefined;
+  if (bound.request_body_hash !== request.bodyHash) {
+    throw sellbaseError(
+      'IDEMPOTENCY_CONFLICT',
+      'This Idempotency-Key was already used with a different request.',
+      'Generate a new Idempotency-Key for a different request.',
+    );
+  }
+  if (bound.status === 'succeeded') return bound.amount;
+  if (bound.status === 'failed') {
+    throw sellbaseError(
+      'VALIDATION_ERROR',
+      'The payment provider rejected the refund.',
+      'Check the payment in the provider dashboard before trying again.',
+      { refund_id: bound.id },
+    );
+  }
+  throw sellbaseError(
+    'INVALID_TRANSITION',
+    'This refund is pending or its provider outcome is unconfirmed.',
+    'Reconcile this refund with the payment provider before requesting another refund.',
+    { refund_id: bound.id },
+  );
+}
+
 /**
  * Reserve one refund attempt before contacting the provider. An uncertain result
  * stays pending and blocks another attempt until it is reconciled; an exception is
@@ -70,8 +123,12 @@ export async function refundOrder(
   amount: number | undefined,
   reason: string,
   notify: boolean,
+  identity?: RequestIdentity,
 ) {
   const { sql } = deps;
+  const request = await refundRequest(identity);
+  const replayed = await replayRefund(sql, storeId, orderId, request);
+  if (replayed !== undefined) return replayed;
   const payments = await deps.payments(storeId);
   if (!payments) {
     throw sellbaseError(
@@ -83,6 +140,9 @@ export async function refundOrder(
 
   const prepared = await sql.begin(async (tx) => {
     const order = await lockOrder(tx, storeId, orderId);
+    // A competing request may have completed after the preliminary read.
+    const replayed = await replayRefund(tx, storeId, orderId, request);
+    if (replayed !== undefined) return { kind: 'replayed' as const, value: replayed };
     const [pending] = await tx<{ id: string }[]>`
       select r.id from sellbase.refunds r
         join sellbase.payments p on p.id = r.payment_id
@@ -140,15 +200,19 @@ export async function refundOrder(
     }
     const { actor_id } = actorRef(actor);
     const [row] = await tx<{ id: string }[]>`
-      insert into sellbase.refunds (store_id, payment_id, amount, reason, status, created_by)
-      values (${storeId}, ${payment.id}, ${value}, ${reason}, 'pending', ${actor_id}) returning id`;
+      insert into sellbase.refunds
+        (store_id, payment_id, amount, reason, status, created_by, request_key_hash, request_body_hash)
+      values (${storeId}, ${payment.id}, ${value}, ${reason}, 'pending', ${actor_id},
+              ${request?.keyHash ?? null}, ${request?.bodyHash ?? null}) returning id`;
     return {
+      kind: 'new' as const,
       order,
       value,
       refundId: row?.id ?? '',
       providerPaymentId: payment.provider_payment_id,
     };
   });
+  if (prepared.kind === 'replayed') return prepared.value;
 
   let result;
   try {
@@ -407,69 +471,109 @@ export function registerOrderActions(app: Hono, deps: Deps, options: AppOptions)
     return loadOrderDetail(sql, storeId, params.id);
   });
 
-  register(app, deps, options, routes.orderRefund, async ({ storeId, actor, params, body }) => {
-    await refundOrder(
-      deps,
-      storeId,
-      params.id,
-      actor,
-      body.amount,
-      body.reason,
-      body.notify_customer,
-    );
-    kickJobs(deps);
-    return loadOrderDetail(sql, storeId, params.id);
-  });
-
-  register(app, deps, options, routes.orderCancel, async ({ storeId, actor, params, body }) => {
-    const [current] = await sql<{ status: string; number: number; refundable: number }[]>`
-      select status, number, amount_paid - amount_refunded as refundable from sellbase.orders where id = ${params.id} and store_id = ${storeId}`;
-    if (!current) throw notFound('Order', params.id, 'Search orders with GET /orders.');
-    assertCancellable(current);
-    let refunded = 0;
-    if (body.refund && current.refundable > 0) {
-      authorize(actor, { kind: 'staff', scope: 'refunds:write' });
-      refunded = await refundOrder(
+  register(
+    app,
+    deps,
+    options,
+    routes.orderRefund,
+    async ({ storeId, actor, params, body, requestIdentity }) => {
+      await refundOrder(
         deps,
         storeId,
         params.id,
         actor,
-        undefined,
-        `Cancelled: ${body.reason}`,
-        false,
+        body.amount,
+        body.reason,
+        body.notify_customer,
+        requestIdentity,
       );
-    }
-    await sql.begin(async (tx) => {
-      const order = await lockOrder(tx, storeId, params.id);
-      // Another request may have cancelled the order after the early status check.
-      assertCancellable(order);
-      if (body.restock) {
-        const lines = await tx<{ variant_id: string; remaining: number }[]>`
+      kickJobs(deps);
+      return loadOrderDetail(sql, storeId, params.id);
+    },
+    async ({ storeId, params, requestIdentity }) => {
+      // Recovery may observe an active owner. Read the bound result only: do not
+      // create a claim or call the provider when the HTTP response is incomplete.
+      const amount = await replayRefund(
+        sql,
+        storeId,
+        params.id,
+        await refundRequest(requestIdentity),
+      );
+      if (amount === undefined) {
+        throw sellbaseError(
+          'IDEMPOTENCY_CONFLICT',
+          'A request with this Idempotency-Key is still in progress.',
+          'Wait a moment and retry with the same key to get its result.',
+        );
+      }
+      return loadOrderDetail(sql, storeId, params.id);
+    },
+  );
+
+  register(
+    app,
+    deps,
+    options,
+    routes.orderCancel,
+    async ({ storeId, actor, params, body, requestIdentity }) => {
+      const [current] = await sql<{ status: string; number: number; refundable: number }[]>`
+      select status, number, amount_paid - amount_refunded as refundable from sellbase.orders where id = ${params.id} and store_id = ${storeId}`;
+      if (!current) throw notFound('Order', params.id, 'Search orders with GET /orders.');
+      // Consult the bound outcome even when the first attempt already refunded the
+      // entire balance or this retry changed its cancellation options.
+      const recovered = await replayRefund(
+        sql,
+        storeId,
+        params.id,
+        await refundRequest(requestIdentity),
+      );
+      assertCancellable(current);
+      let refunded = recovered ?? 0;
+      if (recovered === undefined && body.refund && current.refundable > 0) {
+        authorize(actor, { kind: 'staff', scope: 'refunds:write' });
+        refunded = await refundOrder(
+          deps,
+          storeId,
+          params.id,
+          actor,
+          undefined,
+          `Cancelled: ${body.reason}`,
+          false,
+          requestIdentity,
+        );
+      }
+      await sql.begin(async (tx) => {
+        const order = await lockOrder(tx, storeId, params.id);
+        // Another request may have cancelled the order after the early status check.
+        assertCancellable(order);
+        if (body.restock) {
+          const lines = await tx<{ variant_id: string; remaining: number }[]>`
           select variant_id, quantity - fulfilled_quantity as remaining from sellbase.order_items
            where order_id = ${order.id} and variant_id is not null and quantity > fulfilled_quantity`;
-        const { actor_type, actor_id } = actorRef(actor);
-        for (const line of lines) {
-          const [tracked] =
-            await tx`select 1 from sellbase.inventory_levels where variant_id = ${line.variant_id}`;
-          if (tracked)
-            await tx`select sellbase.adjust_inventory(${line.variant_id}, ${line.remaining}, 'order_cancelled', ${actor_type}, ${actor_id})`;
+          const { actor_type, actor_id } = actorRef(actor);
+          for (const line of lines) {
+            const [tracked] =
+              await tx`select 1 from sellbase.inventory_levels where variant_id = ${line.variant_id}`;
+            if (tracked)
+              await tx`select sellbase.adjust_inventory(${line.variant_id}, ${line.remaining}, 'order_cancelled', ${actor_type}, ${actor_id})`;
+          }
         }
-      }
-      await tx`update sellbase.digital_grants set expires_at = least(expires_at, now()) where order_id = ${order.id}`;
-      await tx`update sellbase.orders set status = 'cancelled', cancelled_at = now(), cancel_reason = ${body.reason} where id = ${order.id}`;
-      await timeline(
-        tx,
-        order,
-        actor,
-        'order.cancelled',
-        `Cancelled: ${body.reason}${refunded ? ` (refunded ${formatMoney(refunded, order.currency)})` : ''}.`,
-        { restock: body.restock, refunded, reason: body.reason },
-      );
-      await tx`select sellbase.emit_event(${storeId}, 'order.cancelled', 'order', ${order.id}, ${tx.json({ notify: body.notify_customer, refunded_amount: refunded } as never)})`;
-    });
-    kickJobs(deps);
-    return loadOrderDetail(sql, storeId, params.id);
-  });
+        await tx`update sellbase.digital_grants set expires_at = least(expires_at, now()) where order_id = ${order.id}`;
+        await tx`update sellbase.orders set status = 'cancelled', cancelled_at = now(), cancel_reason = ${body.reason} where id = ${order.id}`;
+        await timeline(
+          tx,
+          order,
+          actor,
+          'order.cancelled',
+          `Cancelled: ${body.reason}${refunded ? ` (refunded ${formatMoney(refunded, order.currency)})` : ''}.`,
+          { restock: body.restock, refunded, reason: body.reason },
+        );
+        await tx`select sellbase.emit_event(${storeId}, 'order.cancelled', 'order', ${order.id}, ${tx.json({ notify: body.notify_customer, refunded_amount: refunded } as never)})`;
+      });
+      kickJobs(deps);
+      return loadOrderDetail(sql, storeId, params.id);
+    },
+  );
 
   register(app, deps, options, routes.orderPaymentLink, ({ storeId, actor, params, body }) =>
     createPaymentLink(deps, storeId, actor, params.id, body),

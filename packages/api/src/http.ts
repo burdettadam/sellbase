@@ -13,6 +13,12 @@ import { fromDbError, statusFor } from './errors.js';
 
 type Parsed<T extends z.ZodType | undefined> = T extends z.ZodType ? z.output<T> : undefined;
 
+export interface RequestIdentity {
+  scope: string;
+  key: string;
+  requestHash: string;
+}
+
 export interface HandlerCtx<R extends RouteDef> {
   deps: Deps;
   storeId: string;
@@ -21,6 +27,7 @@ export interface HandlerCtx<R extends RouteDef> {
   query: Parsed<R['query']>;
   body: Parsed<R['body']>;
   ip: string | null;
+  requestIdentity?: RequestIdentity | undefined;
 }
 
 export type Handler<R extends RouteDef> = (
@@ -69,6 +76,7 @@ async function withIdempotency(
   key: string | undefined,
   requestHash: string,
   run: () => Promise<StoredResponse>,
+  recover?: (() => Promise<StoredResponse>) | undefined,
 ): Promise<StoredResponse> {
   if (!key) return run();
   if (key.length > 255) {
@@ -94,6 +102,16 @@ async function withIdempotency(
         'Generate a new Idempotency-Key for a different request.',
       );
     }
+    // Only handlers with a read-only recovery path may resolve an incomplete
+    // claim. Never rerun an arbitrary mutation while its first owner may be alive.
+    if (row && row.response_status === null && recover) {
+      const response = await recover();
+      await deps.sql`
+        update sellbase.idempotency_keys set response_status = ${response.status}, response_body = ${deps.sql.json(response.body as never)}
+         where scope = ${scope} and key = ${key} and request_hash = ${requestHash}
+           and response_status is null`;
+      return response;
+    }
     if (!row || row.response_status === null) {
       throw sellbaseError(
         'IDEMPOTENCY_CONFLICT',
@@ -107,11 +125,16 @@ async function withIdempotency(
     const response = await run();
     await deps.sql`
       update sellbase.idempotency_keys set response_status = ${response.status}, response_body = ${deps.sql.json(response.body as never)}
-       where scope = ${scope} and key = ${key}`;
+       where scope = ${scope} and key = ${key} and request_hash = ${requestHash}
+         and response_status is null`;
     return response;
   } catch (error) {
-    // Failed requests are not stored, so the client can fix the input and retry.
-    await deps.sql`delete from sellbase.idempotency_keys where scope = ${scope} and key = ${key}`;
+    // Preserve a response completed by a concurrent recovery request. Financial
+    // handlers retain their own durable operation identity even if this row is lost.
+    await deps.sql`
+      delete from sellbase.idempotency_keys
+       where scope = ${scope} and key = ${key} and request_hash = ${requestHash}
+         and response_status is null`;
     throw error;
   }
 }
@@ -127,6 +150,7 @@ export function register<R extends RouteDef>(
   options: AppOptions,
   route: R,
   handler: Handler<R>,
+  recover?: Handler<R>,
 ) {
   const method = route.method.toLowerCase() as 'get' | 'post' | 'patch' | 'delete';
   app[method](honoPath(route.path), async (c: Context) => {
@@ -156,9 +180,14 @@ export function register<R extends RouteDef>(
     }
     const body = route.body ? parseWith(route.body, rawBody, 'body') : undefined;
 
-    const ctx = { deps, storeId, actor, params, query, body, ip } as HandlerCtx<R>;
-    const execute = async (): Promise<StoredResponse> => {
-      const result = await handler(ctx);
+    const mutating = route.method !== 'GET';
+    const key = mutating ? c.req.header('idempotency-key') : undefined;
+    const scope = `${storeId}:${actor?.id ?? 'public'}:${route.id}:${c.req.path}`;
+    const requestHash = mutating ? await sha256Hex(JSON.stringify(rawBody ?? null)) : '';
+    const requestIdentity = key ? { scope, key, requestHash } : undefined;
+    const ctx = { deps, storeId, actor, params, query, body, ip, requestIdentity } as HandlerCtx<R>;
+    const execute = async (selected: Handler<R> = handler): Promise<StoredResponse> => {
+      const result = await selected(ctx);
       if (route.redirect) return { status: 302, body: result };
       // Validate what the client actually receives: the JSON form (Dates become ISO strings).
       const data: unknown = JSON.parse(JSON.stringify(result));
@@ -166,14 +195,14 @@ export function register<R extends RouteDef>(
       return { status: 200, body: data };
     };
 
-    const mutating = route.method !== 'GET';
     const response = mutating
       ? await withIdempotency(
           deps,
-          `${storeId}:${actor?.id ?? 'public'}:${route.id}:${c.req.path}`,
-          c.req.header('idempotency-key'),
-          await sha256Hex(JSON.stringify(rawBody ?? null)),
+          scope,
+          key,
+          requestHash,
           execute,
+          recover ? () => execute(recover) : undefined,
         )
       : await execute();
 
