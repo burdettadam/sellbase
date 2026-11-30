@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Edge webhook startup:** payment webhooks resolve their existing store lookup during module initialization, before serving requests. Failed lookups remain uncached so requests can retry after installation or recovery, and caught startup errors are not logged. Initial responses, including unsigned rejections, wait for that startup attempt to settle. Redeploy the webhook function to apply this change; no migration is needed.
+
 - **Concurrent cancellation:** cancellation rechecks eligibility while holding the order lock, so concurrent requests with different keys cannot restock or record the same cancellation twice. A stale request receives the existing HTTP 409 `INVALID_TRANSITION` response; replaying the successful request with its original idempotency key still returns its stored result. Redeploy the API function to apply this change; no migration is needed.
 
 - **Edge API startup:** the API resolves its existing store lookup before serving requests, so the first database connection is initialized during module startup. A failed lookup remains uncached and normal requests can retry; uninitialized stores can still serve OpenAPI and CORS after the startup attempt settles. Redeploy the API function to apply this change; no migration is needed.
