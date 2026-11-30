@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Edge jobs startup:** the scheduled worker resolves its existing store lookup during module initialization, before serving requests. Missing-store and connection failures remain nonfatal and are not logged. Authorized runs keep the same SQL client and existing job queries; cold requests, including unauthorized ones, wait for the initial lookup to settle. Startup regressions and the full API/unit qualification passed. Redeploy the jobs function to apply this change; no migration is needed. Hosted acceptance, including Boot and total gateway latency, remains pending.
+
 - **Admin password reset:** the login screen can request a password-reset link in English or Spanish. Requests use the canonical admin landing URL, validate the email, and share pending/error handling with password and magic-link sign-in. The acknowledgement is conditional; the existing recovery screen still handles choosing the new password.
 
 - **Local installer acceptance:** the upgrade rehearsal now covers the current `0015` → `0016` migration with checks for both migration histories, refund identity schema, dry-run rollback, component preservation and paired schema/data dumps. A newer migration tip fails before the local reset until the fixture is updated. This is a disposable local sequential-history check; hosted upgrades and backup restore require separate qualification.
