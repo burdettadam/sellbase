@@ -462,7 +462,35 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     if (grant.expired) throw sellbaseError('FORBIDDEN', 'This download link has expired.', help);
     if (grant.exhausted)
       throw sellbaseError('FORBIDDEN', 'This download link reached its download limit.', help);
-    await sql`update sellbase.digital_grants set downloads_used = downloads_used + 1 where id = ${grant.id}`;
+    // Claim the allowance atomically. Concurrent requests may have passed the
+    // read above, but only a successful update may issue a signed URL.
+    const claimed = await sql<{ id: string }[]>`
+      update sellbase.digital_grants set downloads_used = downloads_used + 1
+       where id = ${grant.id} and store_id = ${storeId} and token_hash = ${hash}
+         and expires_at > now()
+         and (download_limit is null or downloads_used < download_limit)
+       returning id`;
+    if (claimed.length === 0) {
+      const [current] = await sql<{ expired: boolean; exhausted: boolean }[]>`
+        select expires_at <= now() as expired,
+               (download_limit is not null and downloads_used >= download_limit) as exhausted
+          from sellbase.digital_grants
+         where id = ${grant.id} and store_id = ${storeId} and token_hash = ${hash}`;
+      if (!current) throw sellbaseError('NOT_FOUND', 'This download link is not valid.', help);
+      if (current.expired)
+        throw sellbaseError('FORBIDDEN', 'This download link has expired.', help);
+      if (current.exhausted)
+        throw sellbaseError('FORBIDDEN', 'This download link reached its download limit.', help);
+      // An operator may have changed the grant again after the failed claim.
+      // Never issue a URL without a successful allowance update.
+      throw sellbaseError(
+        'FORBIDDEN',
+        'This download link changed before it could be used.',
+        'Try the download link again.',
+      );
+    }
+    // Preserve count-before-signing: a provider failure or lost response does
+    // not restore this committed allowance. No provider call holds a DB lock.
     return { redirect: await deps.storage.signedUrl('sellbase-digital', grant.storage_path, 300) };
   });
 }

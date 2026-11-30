@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Concurrent downloads:** digital grants claim their allowance in one guarded database update. Two requests for the final allowed download yield one redirect and one HTTP 403; expired or removed grants cannot pass a stale eligibility read. Only the winning claim calls Storage. The existing count-before-signing policy remains: a signing failure or lost response still consumes that allowance. Redeploy the API function to apply this correction; no migration is needed. See [download consumption](docs/decisions/0027-atomic-download-limits.md).
+
 - **Edge jobs startup:** the scheduled worker resolves its existing store lookup during module initialization, before serving requests. Missing-store and connection failures remain nonfatal and are not logged. Authorized runs keep the same SQL client and existing job queries; cold requests, including unauthorized ones, wait for the initial lookup to settle. Startup regressions and the full API/unit qualification passed. Redeploy the jobs function to apply this change; no migration is needed. Hosted acceptance, including Boot and total gateway latency, remains pending.
 
 - **Admin password reset:** the login screen can request a password-reset link in English or Spanish. Requests use the canonical admin landing URL, validate the email, and share pending/error handling with password and magic-link sign-in. The acknowledgement is conditional; the existing recovery screen still handles choosing the new password.
