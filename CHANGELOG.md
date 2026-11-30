@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Edge API startup:** the API resolves its existing store lookup before serving requests, so the first database connection is initialized during module startup. A failed lookup remains uncached and normal requests can retry; uninitialized stores can still serve OpenAPI and CORS after the startup attempt settles. Redeploy the API function to apply this change; no migration is needed.
+
 - **Refund payment capacity:** refunds select the payment with the largest remaining amount after its successful refunds, using payment ID to break ties. An exhausted charge no longer hides another usable payment. Requests that need multiple provider refunds are rejected before a refund claim or provider call.
 
 - **Immediate notifications:** first confirmations and booking notices remain deliverable after the database clock moves backwards. Explicit future first-delivery schedules, retry backoff and active worker leases retain their waiting rules.
