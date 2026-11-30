@@ -73,6 +73,9 @@ const es = {
     signIn: 'Entrar',
     magicLink: 'Enviarme un link de acceso',
     magicLinkSent: 'Revisa tu correo: te enviamos un link para entrar.',
+    resetPassword: 'Restablecer mi contraseña',
+    resetPasswordSent:
+      'Si existe una cuenta con este correo, recibirás un enlace para restablecer tu contraseña.',
     notStaff: 'Tu cuenta no es parte del equipo de esta tienda. Pide al dueño que te invite.',
     setPassword: 'Crea tu contraseña',
     setPasswordHint: 'La usarás para entrar al admin de la tienda.',
@@ -645,6 +648,8 @@ const en: Texts = {
     signIn: 'Sign in',
     magicLink: 'Email me a sign-in link',
     magicLinkSent: 'Check your inbox for a sign-in link.',
+    resetPassword: 'Reset my password',
+    resetPasswordSent: 'If an account exists for this email, you’ll receive a password reset link.',
     notStaff: 'Your account is not on this store’s team. Ask the owner to invite you.',
     setPassword: 'Create your password',
     setPasswordHint: 'You will use it to sign in to the store admin.',

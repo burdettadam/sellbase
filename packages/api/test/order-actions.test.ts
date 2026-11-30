@@ -118,6 +118,77 @@ afterAll(async () => {
 });
 
 describe('fulfill', () => {
+  it('rejects duplicate fulfillment items before changing the order or recording shipment effects', async () => {
+    const { id } = await paidOrder();
+    const before = await s.request('GET', `/orders/${id}`, { token });
+    expect(before.status, JSON.stringify(before.body)).toBe(200);
+    expect(before.body).toMatchObject({
+      status: 'open',
+      payment_status: 'paid',
+      fulfillment_status: 'partially_fulfilled',
+    });
+    const tee = before.body.items.find(
+      (item: { fulfillment_type: string }) => item.fulfillment_type === 'shipment',
+    );
+    expect(tee).toMatchObject({ quantity: 3, fulfilled_quantity: 0 });
+    const inventoryBefore = await sql`
+      select * from sellbase.inventory_levels where store_id = ${s.storeId}
+       order by variant_id, location_id`;
+    expect(inventoryBefore).toHaveLength(1);
+
+    const rejected = await s.request('POST', `/orders/${id}/fulfillments`, {
+      token,
+      body: {
+        items: [
+          { order_item_id: tee.id, quantity: 2 },
+          { order_item_id: tee.id, quantity: 3 },
+        ],
+        carrier: 'Estafeta',
+        tracking_number: 'DUPLICATE',
+      },
+    });
+    expect.soft(rejected.status, JSON.stringify(rejected.body)).toBe(400);
+    expect.soft(rejected.body).toMatchObject({
+      error: {
+        code: 'VALIDATION_ERROR',
+        details: {
+          issues: [{ path: 'items', message: 'Each order_item_id must appear only once.' }],
+        },
+      },
+    });
+    const after = await s.request('GET', `/orders/${id}`, { token });
+    expect(after.status, JSON.stringify(after.body)).toBe(200);
+    expect.soft(after.body).toEqual(before.body);
+    const inventoryAfter = await sql`
+      select * from sellbase.inventory_levels where store_id = ${s.storeId}
+       order by variant_id, location_id`;
+    expect.soft(inventoryAfter).toEqual(inventoryBefore);
+    const [effects] = await sql<
+      { fulfillments: number; shipments: number; timeline: number; audit: number; events: number }[]
+    >`
+      select
+        (select count(*)::int from sellbase.fulfillments
+          where order_id = ${id} and type = 'shipment') as fulfillments,
+        (select count(*)::int from sellbase.shipments s
+          join sellbase.fulfillments f on f.id = s.fulfillment_id
+          where f.order_id = ${id}) as shipments,
+        (select count(*)::int from sellbase.order_events
+          where order_id = ${id} and type = 'fulfillment.created') as timeline,
+        (select count(*)::int from sellbase.audit_log
+          where entity = 'order' and entity_id = ${id}
+            and action = 'fulfillment.created') as audit,
+        (select count(*)::int from sellbase.events
+          where entity = 'order' and entity_id = ${id}
+            and type in ('fulfillment.shipped', 'order.completed')) as events`;
+    expect.soft(effects).toEqual({
+      fulfillments: 0,
+      shipments: 0,
+      timeline: 0,
+      audit: 0,
+      events: 0,
+    });
+  });
+
   it('ships part, then the rest, completing the order and emailing tracking', async () => {
     const { id } = await paidOrder();
     const detail = await s.request('GET', `/orders/${id}`, { token });

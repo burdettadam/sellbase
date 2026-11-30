@@ -36,6 +36,37 @@ describe('route contracts', () => {
     expect(body.safeParse({ cart_token: 'short', email: 'a@b.com' }).success).toBe(false);
   });
 
+  it('accepts distinct fulfillment item ids and preserves omitted and empty items', () => {
+    const body = routes.orderFulfill.body;
+    const items = [
+      { order_item_id: '00000000-0000-4000-8000-000000000001', quantity: 2 },
+      { order_item_id: '00000000-0000-4000-8000-000000000002', quantity: 2 },
+    ];
+    expect(body.parse({ items })).toEqual({ items, notify_customer: true });
+    expect(body.parse({})).toEqual({ notify_customer: true });
+    expect(body.parse({ items: [] })).toEqual({ items: [], notify_customer: true });
+  });
+
+  it.each([2, 3])(
+    'rejects repeated fulfillment item ids when the second quantity is %i',
+    (quantity) => {
+      const orderItemId = '00000000-0000-4000-8000-000000000001';
+      const result = routes.orderFulfill.body.safeParse({
+        items: [
+          { order_item_id: orderItemId, quantity: 2 },
+          { order_item_id: orderItemId, quantity },
+        ],
+      });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues).toEqual([
+        expect.objectContaining({
+          path: ['items'],
+          message: 'Each order_item_id must appear only once.',
+        }),
+      ]);
+    },
+  );
+
   it('keeps customs codes in admin responses and accepts older responses without them', () => {
     const physical = {
       weight_g: 120,
