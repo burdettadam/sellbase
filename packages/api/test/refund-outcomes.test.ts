@@ -1,6 +1,12 @@
-import { DEFAULT_AGENT_SCOPES, sellbaseError, type RefundResult } from '@sellbase/core';
+import {
+  API_TOKEN_AUTH_SCHEME,
+  DEFAULT_AGENT_SCOPES,
+  sellbaseError,
+  type RefundResult,
+} from '@sellbase/core';
+import type { TransactionSql } from 'postgres';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { runJobs } from '../src/index.js';
+import { createApiApp, runJobs } from '../src/index.js';
 import { createTestStore, sendWebhook, sql } from './helpers.js';
 
 async function paidOrder() {
@@ -199,5 +205,382 @@ describe('provider refund outcomes', () => {
     const cancelled = await sql`
       select id from sellbase.events where entity_id = ${fixture.id} and type = 'order.cancelled'`;
     expect(cancelled).toHaveLength(0);
+  });
+});
+
+describe('refund request recovery after a committed refund', () => {
+  it.each(['detail', 'response cache'] as const)(
+    'recovers the same refund after a %s failure',
+    async (point) => {
+      const fixture = await paidOrder();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      let armed = true;
+      let hits = 0;
+      const failingSql = new Proxy(sql, {
+        apply(target, thisArg, args) {
+          const query = Array.isArray(args[0]) ? args[0].join(' ').replace(/\s+/g, ' ') : '';
+          const fail =
+            point === 'detail'
+              ? query.includes('from sellbase.order_items i')
+              : query.includes('update sellbase.idempotency_keys set response_status');
+          if (armed && fail) {
+            armed = false;
+            hits += 1;
+            throw new Error('Injected failure after the refund committed');
+          }
+          return Reflect.apply(target, thisArg, args) as unknown;
+        },
+      });
+      const api = createApiApp(
+        { ...fixture.store.deps, sql: failingSql },
+        { validateResponses: true, rateLimitPerMinute: 10_000 },
+      );
+      const key = crypto.randomUUID();
+      const request = async () => {
+        const response = await api.request(`/sellbase-api/v1/orders/${fixture.id}/refunds`, {
+          method: 'POST',
+          headers: {
+            authorization: `${API_TOKEN_AUTH_SCHEME} ${fixture.token}`,
+            'content-type': 'application/json',
+            'idempotency-key': key,
+          },
+          body: JSON.stringify({
+            amount: 5000,
+            reason: 'Response recovery test',
+            notify_customer: false,
+            confirm: true,
+          }),
+        });
+        return { status: response.status, body: await response.json() };
+      };
+      expect((await request()).status).toBe(500);
+      expect(hits).toBe(1);
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      const committed = await fixture.detail();
+      expect(committed).toMatchObject({
+        amount_refunded: 5000,
+        payment_status: 'partially_refunded',
+        refunds: [{ amount: 5000, status: 'succeeded' }],
+      });
+      const retry = await request();
+      expect.soft(retry.status).toBe(200);
+      expect.soft(retry.body).toEqual(committed);
+      expect.soft(fixture.store.payments.refunds).toHaveLength(1);
+      expect.soft(await fixture.refundEvents()).toHaveLength(1);
+      const [effects] = await sql<{ timeline: number; audit: number }[]>`
+        select
+          (select count(*)::int from sellbase.order_events
+            where order_id = ${fixture.id} and type = 'refund.created') as timeline,
+          (select count(*)::int from sellbase.audit_log
+            where entity_id = ${fixture.id} and entity = 'order'
+              and action = 'refund.created') as audit`;
+      expect.soft(effects).toEqual({ timeline: 1, audit: 1 });
+    },
+  );
+});
+
+describe('durable refund request identities', () => {
+  it('retains the binding after HTTP cache loss and rejects a changed body', async () => {
+    const fixture = await paidOrder();
+    const key = crypto.randomUUID();
+    const first = await fixture.refund(key);
+    expect(first.status).toBe(200);
+    await sql`delete from sellbase.idempotency_keys
+      where key = ${key} and scope like ${`${fixture.store.storeId}:%`}`;
+    const changed = await fixture.store.request('POST', `/orders/${fixture.id}/refunds`, {
+      token: fixture.token,
+      headers: { 'idempotency-key': key },
+      body: { amount: 6000, reason: 'Customer return', confirm: true },
+    });
+    expect(changed.status).toBe(409);
+    expect(changed.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    const retry = await fixture.refund(key);
+    expect(retry.status).toBe(200);
+    expect(retry.body).toEqual(first.body);
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+    expect(await fixture.refundEvents()).toHaveLength(1);
+  });
+
+  it('replays a known failure and requires a new key for another provider attempt', async () => {
+    const fixture = await paidOrder();
+    const provider = vi
+      .spyOn(fixture.store.payments.adapter, 'refund')
+      .mockResolvedValueOnce({ provider_refund_id: 're_failed_bound', status: 'failed' })
+      .mockResolvedValueOnce({ provider_refund_id: 're_success_new', status: 'succeeded' });
+    const key = crypto.randomUUID();
+    const first = await fixture.refund(key);
+    expect(first.status).toBe(400);
+    const replay = await fixture.refund(key);
+    expect(replay.status).toBe(400);
+    expect(replay.body).toEqual(first.body);
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(await fixture.refundEvents()).toHaveLength(0);
+    const newAttempt = await fixture.refund();
+    expect(newAttempt.status).toBe(200);
+    expect(newAttempt.body.amount_refunded).toBe(5000);
+    expect(provider).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['missing', 'throwing'] as const)(
+    'recovers a successful refund with %s provider configuration',
+    async (mode) => {
+      const fixture = await paidOrder();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const key = crypto.randomUUID();
+      const first = await fixture.refund(key);
+      expect(first.status).toBe(200);
+      await sql`delete from sellbase.idempotency_keys
+        where key = ${key} and scope like ${`${fixture.store.storeId}:%`}`;
+      const resolver = vi.spyOn(fixture.store.deps, 'payments');
+      if (mode === 'missing') resolver.mockResolvedValue(null);
+      else resolver.mockRejectedValue(new Error('Provider configuration unavailable'));
+      const retry = await fixture.refund(key);
+      expect(retry.status).toBe(200);
+      expect(retry.body).toEqual(first.body);
+      expect(resolver).not.toHaveBeenCalled();
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      expect((await fixture.refund()).status).toBe(mode === 'missing' ? 400 : 500);
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+    },
+  );
+
+  it('recovers a committed refund behind an incomplete HTTP claim', async () => {
+    const fixture = await paidOrder();
+    const key = crypto.randomUUID();
+    const first = await fixture.refund(key);
+    expect(first.status).toBe(200);
+    await sql`update sellbase.idempotency_keys
+      set response_status = null, response_body = null
+      where key = ${key} and scope like ${`${fixture.store.storeId}:%`}`;
+    const replay = await fixture.refund(key);
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(first.body);
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+    expect(await fixture.refundEvents()).toHaveLength(1);
+  });
+
+  it('does not create a refund when an incomplete HTTP claim has no bound operation', async () => {
+    const fixture = await paidOrder();
+    const firstKey = crypto.randomUUID();
+    expect((await fixture.refund(firstKey)).status).toBe(200);
+    const unboundKey = crypto.randomUUID();
+    await sql`insert into sellbase.idempotency_keys (scope, key, request_hash)
+      select scope, ${unboundKey}, request_hash from sellbase.idempotency_keys
+       where key = ${firstKey} and scope like ${`${fixture.store.storeId}:%`}`;
+    const before = await fixture.detail();
+    const replay = await fixture.refund(unboundKey);
+    expect(replay.status).toBe(409);
+    expect(replay.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(await fixture.detail()).toEqual(before);
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+  });
+
+  it('keeps a recovered response when the original request fails late', async () => {
+    const fixture = await paidOrder();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let entered!: () => void;
+    const reachedDetail = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const failDetail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let armed = true;
+    const gatedSql = new Proxy(sql, {
+      apply(target, thisArg, args) {
+        const query = Array.isArray(args[0]) ? args[0].join(' ').replace(/\s+/g, ' ') : '';
+        if (armed && query.includes('from sellbase.order_items i')) {
+          armed = false;
+          entered();
+          return failDetail.then(() => {
+            throw new Error('Original response failed after recovery');
+          });
+        }
+        return Reflect.apply(target, thisArg, args) as unknown;
+      },
+    });
+    const api = createApiApp(
+      { ...fixture.store.deps, sql: gatedSql },
+      { validateResponses: true, rateLimitPerMinute: 10_000 },
+    );
+    const key = crypto.randomUUID();
+    const body = {
+      amount: 5000,
+      reason: 'Late owner recovery',
+      notify_customer: false,
+      confirm: true,
+    };
+    const request = () =>
+      Promise.resolve(
+        api.request(`/sellbase-api/v1/orders/${fixture.id}/refunds`, {
+          method: 'POST',
+          headers: {
+            authorization: `${API_TOKEN_AUTH_SCHEME} ${fixture.token}`,
+            'content-type': 'application/json',
+            'idempotency-key': key,
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    const requests: Promise<Response>[] = [];
+    try {
+      const original = request();
+      requests.push(original);
+      await Promise.race([
+        reachedDetail,
+        original.then((response) => {
+          throw new Error(`Original returned ${response.status} before the detail gate`);
+        }),
+      ]);
+      expect(await fixture.detail()).toMatchObject({ amount_refunded: 5000 });
+      const recovering = request();
+      requests.push(recovering);
+      const recovered = await recovering;
+      const recoveredBody: unknown = await recovered.json();
+      expect(recovered.status, JSON.stringify(recoveredBody)).toBe(200);
+      expect(recoveredBody).toMatchObject({ amount_refunded: 5000 });
+      release();
+      expect((await original).status).toBe(500);
+      const [cached] = await sql<{ response_status: number; response_body: unknown }[]>`
+        select response_status, response_body from sellbase.idempotency_keys
+         where key = ${key} and scope like ${`${fixture.store.storeId}:%`}`;
+      expect(cached).toEqual({ response_status: 200, response_body: recoveredBody });
+      const replay = await request();
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual(recoveredBody);
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      expect(await fixture.refundEvents()).toHaveLength(1);
+    } finally {
+      release();
+      await Promise.allSettled(requests);
+    }
+  });
+
+  it('keeps incomplete claims for other mutations blocked', async () => {
+    const fixture = await paidOrder();
+    const key = crypto.randomUUID();
+    const request = () =>
+      fixture.store.request('POST', `/orders/${fixture.id}/notes`, {
+        token: fixture.token,
+        headers: { 'idempotency-key': key },
+        body: { note: 'Incomplete non-refund request' },
+      });
+    const first = await request();
+    expect(first.status).toBe(200);
+    await sql`update sellbase.idempotency_keys
+      set response_status = null, response_body = null
+      where key = ${key} and scope like ${`${fixture.store.storeId}:%`}`;
+    expect((await request()).status).toBe(409);
+    expect(await fixture.detail()).toEqual(first.body);
+    expect(fixture.store.payments.refunds).toHaveLength(0);
+  });
+});
+
+describe('cancellation recovery after a committed refund', () => {
+  it('preserves the original refund and body binding after the cancellation transaction fails', async () => {
+    const fixture = await paidOrder();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let armed = true;
+    let failures = 0;
+    const failingSql = new Proxy(sql, {
+      get(target, property, receiver) {
+        if (property === 'begin') {
+          return (callback: (tx: TransactionSql) => Promise<unknown>) =>
+            target.begin(async (tx) =>
+              callback(
+                new Proxy(tx, {
+                  apply(transaction, thisArg, args) {
+                    const query = Array.isArray(args[0])
+                      ? args[0].join(' ').replace(/\s+/g, ' ')
+                      : '';
+                    if (
+                      armed &&
+                      query.includes("update sellbase.orders set status = 'cancelled'")
+                    ) {
+                      armed = false;
+                      failures += 1;
+                      throw new Error('Cancellation failed after its refund committed');
+                    }
+                    return Reflect.apply(transaction, thisArg, args) as unknown;
+                  },
+                }),
+              ),
+            );
+        }
+        return Reflect.get(target, property, receiver) as unknown;
+      },
+    });
+    const api = createApiApp(
+      { ...fixture.store.deps, sql: failingSql },
+      { validateResponses: true, rateLimitPerMinute: 10_000 },
+    );
+    const key = crypto.randomUUID();
+    const original = {
+      reason: 'Cancellation recovery',
+      refund: true,
+      restock: true,
+      notify_customer: false,
+      confirm: true,
+    };
+    const request = async (body = original) => {
+      const response = await api.request(`/sellbase-api/v1/orders/${fixture.id}/cancel`, {
+        method: 'POST',
+        headers: {
+          authorization: `${API_TOKEN_AUTH_SCHEME} ${fixture.token}`,
+          'content-type': 'application/json',
+          'idempotency-key': key,
+        },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const inventory = async () =>
+      (
+        await sql`
+      select on_hand, reserved from sellbase.inventory_levels where variant_id = ${fixture.variantId}`
+      )[0];
+    expect((await request()).status).toBe(500);
+    expect(failures).toBe(1);
+    const committed = await fixture.detail();
+    expect(committed).toMatchObject({ status: 'open', payment_status: 'refunded' });
+    expect(committed.amount_refunded).toBe(committed.amount_paid);
+    expect(await inventory()).toEqual({ on_hand: 0, reserved: 0 });
+    const changed = await request({
+      ...original,
+      refund: false,
+      restock: false,
+      reason: 'Changed body',
+    });
+    expect(changed.status).toBe(409);
+    expect(changed.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(await fixture.detail()).toEqual(committed);
+    const recovered = await request();
+    expect(recovered.status).toBe(200);
+    expect(recovered.body).toMatchObject({
+      status: 'cancelled',
+      amount_refunded: committed.amount_paid,
+      payment_status: 'refunded',
+    });
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+    expect(await fixture.refundEvents()).toHaveLength(1);
+    expect(await inventory()).toEqual({ on_hand: 1, reserved: 0 });
+    const timeline = await sql`
+      select data from sellbase.order_events where order_id = ${fixture.id} and type = 'order.cancelled'`;
+    expect(timeline).toHaveLength(1);
+    expect(timeline[0]?.data).toMatchObject({ refunded: committed.amount_paid, restock: true });
+    const audit = await sql`
+      select diff from sellbase.audit_log where entity_id = ${fixture.id} and action = 'order.cancelled'`;
+    expect(audit).toHaveLength(1);
+    expect(audit[0]?.diff).toMatchObject({ refunded: committed.amount_paid, restock: true });
+    const events = await sql`
+      select payload from sellbase.events where entity_id = ${fixture.id} and type = 'order.cancelled'`;
+    expect(events).toHaveLength(1);
+    expect(events[0]?.payload).toMatchObject({ refunded_amount: committed.amount_paid });
+    const replay = await request();
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(recovered.body);
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+    expect(await inventory()).toEqual({ on_hand: 1, reserved: 0 });
   });
 });
