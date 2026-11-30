@@ -8,6 +8,13 @@ declare const Deno: {
 };
 
 const d = deps({ applicationName: 'sellbase-jobs' });
+try {
+  // Open the first database connection during module initialization, before serving requests.
+  await d.storeId();
+} catch {
+  // init deploys functions before creating the store. Keep serving and let
+  // authorized job runs retry database access through their existing queries.
+}
 const bootId = crypto.randomUUID();
 
 /** Connection metadata only: never return the URL, credentials, or host name. */

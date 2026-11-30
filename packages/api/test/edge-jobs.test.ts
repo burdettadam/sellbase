@@ -8,12 +8,13 @@ type Handler = (request: Request) => Response | Promise<Response>;
 type PhaseOptions = { onPhase?: (phase: string) => void };
 
 const serviceKey = 'service-role-secret-fixture';
-const dependencies = {};
+const dependencies = { storeId: vi.fn<() => Promise<string>>() };
 const summary = { processed: 2, failed: 0, webhooks: { sent: 1, failed: 0 } };
 let environment: Record<string, string | undefined>;
 
 beforeEach(() => {
   vi.resetModules();
+  dependencies.storeId.mockReset().mockResolvedValue('store-id-fixture');
   mocks.deps.mockReset().mockReturnValue(dependencies);
   mocks.runJobs.mockReset().mockResolvedValue(summary);
   vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -38,6 +39,7 @@ async function loadHandler() {
     version: { deno: 'deno-version-fixture' },
   });
   await import('../src/edge/jobs.js');
+  expect(dependencies.storeId).toHaveBeenCalledTimes(1);
   expect(handlers).toHaveLength(1);
   return handlers[0]!;
 }
