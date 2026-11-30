@@ -119,36 +119,53 @@ function AuthFrame({ children }: { children: ReactNode }) {
 }
 
 export function Login() {
+  type LoginAction = 'password' | 'magicLink' | 'resetPassword';
   const { supabase, t } = useAdmin();
   const { absolute } = useRouter();
+  const formRef = useRef<HTMLFormElement>(null);
+  const inFlight = useRef(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [sent, setSent] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState<'magicLink' | 'resetPassword' | null>(null);
+  const [pending, setPending] = useState<LoginAction | null>(null);
+  const busy = pending !== null;
 
-  async function signIn(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
+  function clearFeedback() {
     setError(null);
-    const { error: err } = await supabase.auth.signInWithPassword({ email, password });
-    setBusy(false);
-    if (err) setError(err.message);
+    setSent(null);
   }
 
-  async function magicLink() {
-    if (!email) return;
-    setBusy(true);
-    // A single allowed landing URL works from every admin page and both routing modes.
-    const redirectTo = new URL(absolute('/'));
-    redirectTo.hash = '';
-    const { error: err } = await supabase.auth.signInWithOtp({
-      email,
-      options: { emailRedirectTo: redirectTo.href, shouldCreateUser: false },
-    });
-    setBusy(false);
-    if (err) setError(err.message);
-    else setSent(true);
+  async function submit(action: LoginAction) {
+    if (inFlight.current || (action === 'password' && !password)) return;
+    if (!formRef.current?.reportValidity()) return;
+    inFlight.current = true;
+    setPending(action);
+    clearFeedback();
+    try {
+      if (action === 'password') {
+        const { error: err } = await supabase.auth.signInWithPassword({ email, password });
+        if (err) setError(err.message);
+      } else {
+        // A single allowed landing URL works from every admin page and both routing modes.
+        const redirectTo = new URL(absolute('/'));
+        redirectTo.hash = '';
+        const { error: err } =
+          action === 'magicLink'
+            ? await supabase.auth.signInWithOtp({
+                email,
+                options: { emailRedirectTo: redirectTo.href, shouldCreateUser: false },
+              })
+            : await supabase.auth.resetPasswordForEmail(email, { redirectTo: redirectTo.href });
+        if (err) setError(err.message);
+        else setSent(action);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      inFlight.current = false;
+      setPending(null);
+    }
   }
 
   return (
@@ -156,31 +173,68 @@ export function Login() {
       <h1 className="sb:text-xl sb:font-semibold sb:text-[var(--sba-text-strong)]">
         {t.login.title}
       </h1>
-      <form onSubmit={signIn} className="sb:flex sb:flex-col sb:gap-3">
+      <form
+        ref={formRef}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit('password');
+        }}
+        className="sb:flex sb:flex-col sb:gap-3"
+      >
         <Field label={t.login.email}>
           <Input
             type="email"
             autoComplete="email"
             required
+            disabled={busy}
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onChange={(event) => {
+              setEmail(event.target.value);
+              clearFeedback();
+            }}
           />
         </Field>
         <Field label={t.login.password}>
           <Input
             type="password"
             autoComplete="current-password"
+            disabled={busy}
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(event) => {
+              setPassword(event.target.value);
+              clearFeedback();
+            }}
           />
         </Field>
         {error && <Banner tone="critical">{error}</Banner>}
-        {sent && <Banner tone="success">{t.login.magicLinkSent}</Banner>}
-        <Button type="submit" size="lg" disabled={busy || !password} loading={busy && !sent}>
+        {sent && (
+          <Banner tone="success">
+            {sent === 'magicLink' ? t.login.magicLinkSent : t.login.resetPasswordSent}
+          </Banner>
+        )}
+        <Button
+          type="submit"
+          size="lg"
+          disabled={busy || !password}
+          loading={pending === 'password'}
+        >
           {t.login.signIn}
         </Button>
-        <Button variant="tertiary" onClick={magicLink} disabled={busy || !email}>
+        <Button
+          variant="tertiary"
+          onClick={() => void submit('magicLink')}
+          disabled={busy || !email}
+          loading={pending === 'magicLink'}
+        >
           {t.login.magicLink}
+        </Button>
+        <Button
+          variant="tertiary"
+          onClick={() => void submit('resetPassword')}
+          disabled={busy || !email}
+          loading={pending === 'resetPassword'}
+        >
+          {t.login.resetPassword}
         </Button>
       </form>
     </AuthFrame>

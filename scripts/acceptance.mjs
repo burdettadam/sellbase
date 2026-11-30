@@ -7,13 +7,20 @@
  * The "agent" is a scripted MCP client speaking stdio to `npx sellbase mcp`, exactly the
  * server Claude Code or Cursor would launch. Real LLM runs live in evals/ (Phase 2).
  *
- * Requires: Docker, the local Supabase stack of this repo (project_id "sellbase"),
- * STRIPE_SECRET_KEY (test) and STRIPE_WEBHOOK_SECRET in the environment or ./.env.
- * It resets the local database and restarts the stack from the temp project, then
- * restarts it from this repo at the end.
+ * Requires: Docker, psql, a disposable local Supabase stack (project_id "sellbase",
+ * default loopback ports), STRIPE_SECRET_KEY (test) and STRIPE_WEBHOOK_SECRET in the
+ * environment or ./.env. No hosted project is created or targeted.
+ * This destroys the local database. The final restart restores the repo's stack
+ * configuration and functions, not the data that existed before the reset.
+ *
+ * This qualifies local installation and a sequential-history upgrade fixture only.
+ * test_purchase uses a direct Stripe test PaymentIntent and the shared order/jobs
+ * path; hosted Checkout, webhook arrival, delivered email and backup restore need
+ * separate evidence.
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { deepStrictEqual } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -24,6 +31,22 @@ import { packSellbase } from './lib/pack.mjs';
 
 const repo = resolve(import.meta.dirname, '..');
 const supabaseBin = join(repo, 'node_modules/.bin/supabase');
+const upgradeFrom = '0015';
+const upgradeTo = '0016';
+const upgradeMigration = '0016_refund_request_identity.sql';
+const migrationFiles = readdirSync(join(repo, 'supabase/migrations'))
+  .filter((file) => file.endsWith('.sql'))
+  .sort();
+// The fixture reverses one known additive migration. Fail before any reset when
+// the source advances; never pretend an older fixture proves the latest upgrade.
+if (
+  migrationFiles.some((file) => !/^\d{4}_.+\.sql$/.test(file)) ||
+  migrationFiles.at(-1) !== upgradeMigration ||
+  migrationFiles.at(-2)?.slice(0, 4) !== upgradeFrom
+) {
+  throw new Error('Refresh the local upgrade acceptance fixture for the current migrations.');
+}
+const migrationVersions = migrationFiles.map((file) => file.slice(0, 4));
 const env = { ...Object.fromEntries(readEnv(join(repo, '.env'))), ...process.env };
 const started = Date.now();
 const elapsed = () => `${((Date.now() - started) / 1000).toFixed(0)}s`;
@@ -119,7 +142,7 @@ await writeFile(join(app, 'supabase/config.toml'), toml);
 
 // 3. "Existing Supabase": the running local stack, with an empty database.
 say('Resetting the local database (clean install)…');
-sh(supabaseBin, ['db', 'reset', '--no-seed'], app, { quiet: true });
+sh(supabaseBin, ['db', 'reset', '--local', '--no-seed'], app, { quiet: true });
 
 try {
   // 4. sellbase init --yes
@@ -275,31 +298,54 @@ try {
   say('next build of the user project…');
   sh('pnpm', ['build'], app, { quiet: true });
 
-  // 7. Upgrade from an older install: the 0010 migration and two components are "old".
-  say('Simulating an older install for `sellbase upgrade`…');
+  // 7. Rehearse the latest migration on this disposable local install only.
+  say(`Simulating schema ${upgradeFrom} for local sellbase upgrade…`);
   const dbUrl = 'postgresql://postgres:postgres@127.0.0.1:54322/postgres';
-  const db = (query) => sh('psql', [dbUrl, '-Atc', query], app, { quiet: true }).toString().trim();
-  // Restore the pre-0010 functions before dropping its columns (documented rollback).
-  const previousFunction = (file, name) => {
-    const source = readFileSync(join(repo, 'supabase/migrations', file), 'utf8');
-    const functionAt = source.indexOf(`function sellbase.${name}(`);
-    const start = source.lastIndexOf('\ncreate ', functionAt) + 1;
-    const end = source.indexOf('\n$$;', functionAt) + 4;
-    if (functionAt < 0 || end < 4) throw new Error(`Missing previous function ${name}`);
-    return source.slice(start, end).replace(/^create function/, 'create or replace function');
+  const db = (query) =>
+    sh('psql', [dbUrl, '-X', '-v', 'ON_ERROR_STOP=1', '-Atc', query], app, { quiet: true })
+      .toString()
+      .trim();
+  const migrationState = () =>
+    JSON.parse(
+      db(`select json_build_object(
+        'schema_versions', (select json_agg(version order by version) from sellbase.schema_version),
+        'migration_versions', (select json_agg(version order by version)
+          from supabase_migrations.schema_migrations),
+        'identity_columns', coalesce((select json_agg(column_name order by column_name)
+          from information_schema.columns where table_schema = 'sellbase' and table_name = 'refunds'
+            and column_name in ('request_key_hash', 'request_body_hash')), '[]'::json),
+        'identity_constraint', exists(select 1 from pg_constraint
+          where conrelid = 'sellbase.refunds'::regclass
+            and conname = 'refunds_request_identity_complete' and contype = 'c' and convalidated),
+        'identity_index', to_regclass('sellbase.refunds_request_identity') is not null,
+        'refunds', (select count(*)::int from sellbase.refunds))`),
+    );
+  const currentState = {
+    schema_versions: migrationVersions,
+    migration_versions: migrationVersions,
+    identity_columns: ['request_body_hash', 'request_key_hash'],
+    identity_constraint: true,
+    identity_index: true,
+    refunds: 0,
   };
-  db(
-    [
-      previousFunction('0004_services.sql', 'release_checkout_session'),
-      previousFunction('0001_init.sql', 'release_expired_checkouts'),
-      previousFunction('0004_services.sql', 'hold_booking'),
-      previousFunction('0003_jobs_schedule.sql', 'invoke_jobs'),
-    ].join('\n'),
-  );
-  db(`alter table sellbase.checkout_sessions
-        drop column provider_status, drop column provider_checked_at, drop column provider_last_error;
-      delete from sellbase.schema_version where version = '0010';
-      delete from supabase_migrations.schema_migrations where version = '0010';`);
+  // Exact sequential history and no refund rows are required before removing
+  // fixture-only columns. This is not a rollback procedure for an installed shop.
+  deepStrictEqual(migrationState(), currentState, 'unexpected clean-install migration state');
+  db(`begin;
+      alter table sellbase.refunds drop column request_key_hash, drop column request_body_hash;
+      delete from sellbase.schema_version where version = '${upgradeTo}';
+      delete from supabase_migrations.schema_migrations where version = '${upgradeTo}';
+      commit;`);
+  const previousVersions = migrationVersions.slice(0, -1);
+  const previousState = {
+    schema_versions: previousVersions,
+    migration_versions: previousVersions,
+    identity_columns: [],
+    identity_constraint: false,
+    identity_index: false,
+    refunds: 0,
+  };
+  deepStrictEqual(migrationState(), previousState, 'older-install fixture was not prepared');
   const manifestPath = join(app, '.sellbase/manifest.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   const sha = (t) => createHash('sha256').update(t).digest('hex');
@@ -329,40 +375,47 @@ try {
     ).toString();
   const dry = cli(['upgrade', '--dry-run', '--skip-install']);
   for (const expected of [
-    '0010_stripe_reservation_lifecycle.sql',
+    upgradeMigration,
     'applies cleanly',
     `Update ${card}`,
     `Edited ${checkout}`,
   ])
     if (!dry.includes(expected))
       throw new Error(`upgrade --dry-run did not report: ${expected}\n${dry}`);
-  if (db('select max(version) from sellbase.schema_version') !== '0009')
-    throw new Error('the dry run changed the database');
+  deepStrictEqual(migrationState(), previousState, 'the dry run changed the migration state');
+  if (readFileSync(join(app, card), 'utf8') !== oldCard)
+    throw new Error('the dry run changed the untouched component');
+  if (readFileSync(join(app, checkout), 'utf8') !== edited)
+    throw new Error('the dry run changed the edited component');
   say(
-    'upgrade --dry-run: 1 pending migration (applies cleanly), 1 update, 1 diff; database untouched',
+    'upgrade --dry-run: 1 pending migration (applies cleanly), 1 update, 1 diff; schema and files unchanged',
   );
 
   cli(['upgrade', '--skip-install']);
-  if (db('select max(version) from sellbase.schema_version') !== '0010')
-    throw new Error('upgrade did not apply 0010');
+  deepStrictEqual(migrationState(), currentState, `upgrade did not restore schema ${upgradeTo}`);
   if (readFileSync(join(app, card), 'utf8') === oldCard) throw new Error(`${card} was not updated`);
   if (readFileSync(join(app, checkout), 'utf8') !== edited)
     throw new Error(`${checkout} was overwritten`);
   if (!existsSync(join(app, '.sellbase/updates', `${checkout}.diff`)))
     throw new Error('no diff for the edited file');
-  if (!readdirSync(join(app, '.sellbase/backups')).some((f) => f.endsWith('-data.sql')))
-    throw new Error('no backup was written');
+  const backupsDir = join(app, '.sellbase/backups');
+  const dataBackup = readdirSync(backupsDir).find((file) => file.endsWith('-data.sql'));
+  if (!dataBackup) throw new Error('no data backup was written');
+  for (const file of [dataBackup, dataBackup.replace(/-data\.sql$/, '-schema.sql')]) {
+    if (!existsSync(join(backupsDir, file)) || !readFileSync(join(backupsDir, file), 'utf8').trim())
+      throw new Error(`missing or empty backup: ${file}`);
+  }
   say(
-    'upgrade: migration applied after a backup, untouched component updated, edited one kept with a diff',
+    'upgrade: latest migration applied, schema/data dumps written, untouched component updated, edited one kept with a diff',
   );
 
   const seconds = (Date.now() - started) / 1000;
-  say(
-    `ACCEPTED: order #${purchase.order_number}, ${purchase.total_amount / 100} ${purchase.currency}, in ${seconds.toFixed(0)}s (limit 600s)`,
-  );
   if (seconds > 600) throw new Error('Took longer than 10 minutes');
+  say(
+    `LOCAL ACCEPTED: order #${purchase.order_number}, ${purchase.total_amount / 100} ${purchase.currency}, schema ${upgradeFrom} → ${upgradeTo}, in ${seconds.toFixed(0)}s (limit 600s)`,
+  );
 } finally {
-  // Put the stack back on this repo's config and functions.
+  // Put the stack back on this repo's config and functions; this does not restore prior data.
   say('Restoring the local stack from the repo…');
   sh(supabaseBin, ['stop'], app, { quiet: true });
   sh(supabaseBin, ['start'], repo, { quiet: true });

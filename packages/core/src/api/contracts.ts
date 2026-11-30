@@ -1184,13 +1184,17 @@ export const routes = {
     path: '/orders/:id/fulfillments',
     summary: 'Mark items as shipped (manual shipping) with carrier and tracking',
     description:
-      'Omit `items` to ship everything still pending. The customer gets a "your order is on its way" email unless notify_customer is false.',
+      'Omit `items` to ship everything still pending. Each `order_item_id` may appear only once; combine its quantity into one entry. The customer gets a "your order is on its way" email unless notify_customer is false.',
     tag: 'orders',
     auth: staff('orders:write'),
     params: z.object({ id }),
     body: z.object({
       items: z
         .array(z.object({ order_item_id: id, quantity: z.number().int().positive() }))
+        .refine(
+          (items) => new Set(items.map((item) => item.order_item_id)).size === items.length,
+          'Each order_item_id must appear only once.',
+        )
         .optional(),
       carrier: z.string().max(80).optional(),
       tracking_number: z.string().max(120).optional(),

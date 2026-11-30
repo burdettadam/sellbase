@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Admin password reset:** the login screen can request a password-reset link in English or Spanish. Requests use the canonical admin landing URL, validate the email, and share pending/error handling with password and magic-link sign-in. The acknowledgement is conditional; the existing recovery screen still handles choosing the new password.
+
+- **Local installer acceptance:** the upgrade rehearsal now covers the current `0015` → `0016` migration with checks for both migration histories, refund identity schema, dry-run rollback, component preservation and paired schema/data dumps. A newer migration tip fails before the local reset until the fixture is updated. This is a disposable local sequential-history check; hosted upgrades and backup restore require separate qualification.
+
+- **Fulfillment request validation:** each `order_item_id` may appear only once in a manual fulfillment request. Repeated IDs return HTTP 400 `VALIDATION_ERROR` before changing the order or recording shipment effects; combine each line's quantity into one entry. Omitted `items` still ships everything pending. Redeploy the API function to apply this change; no migration is needed.
+
 - **Refund request recovery:** keyed refunds retain their original operation after a lost HTTP response. Successful replays do not call the provider again, changed bodies conflict, and pending/failed outcomes keep their binding. Cancellation retries retain a refund that committed before their cancellation transaction failed. Migration 0016 must precede the API rollout.
 
 - **Edge webhook startup:** payment webhooks resolve their existing store lookup during module initialization, before serving requests. Failed lookups remain uncached so requests can retry after installation or recovery, and caught startup errors are not logged. Initial responses, including unsigned rejections, wait for that startup attempt to settle. Redeploy the webhook function to apply this change; no migration is needed.
