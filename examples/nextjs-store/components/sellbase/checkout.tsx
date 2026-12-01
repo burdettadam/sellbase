@@ -2,15 +2,21 @@
 
 /*
  * Sellbase · checkout
- * Email, shipping address (only when something ships), shipping option and order summary,
- * then redirects to the payment provider. The order is created by the payment webhook,
- * never by this page. `successPath` must exist (e.g. /gracias) and should call
+ * Email, consent, shipping and order summary, then redirects to the payment provider.
+ * Configured Stripe-hosted shipping collects the address and delivery choice on Stripe.
+ * The order is created by the payment webhook, never by this page. `successPath` must exist (e.g. /gracias) and should call
  * `useCart().clear()`.
  * AI: restyle and reorder fields freely; keep the fields the API requires (email, and the
- * address + shipping option when `cart.requires_shipping`). Services with a deposit offer
- * "pay deposit / pay total" (pay_mode).
+ * address + shipping option for merchant shipping). Services with a deposit offer
+ * "pay deposit / pay total" (pay_mode); deposits keep the merchant shipping flow.
  */
-import { useCart, useCheckout, useShippingRates, type Address } from '@sellbase/react';
+import {
+  useCart,
+  useCheckout,
+  useSellbase,
+  useShippingRates,
+  type Address,
+} from '@sellbase/react';
 import { useEffect, useState, type FormEvent } from 'react';
 
 const input = 'w-full rounded-md border border-[var(--sb-border)] bg-[var(--sb-bg)] px-3 py-2';
@@ -26,6 +32,10 @@ export function Checkout({
 }) {
   const cart = useCart();
   const checkout = useCheckout();
+  const { sellbase } = useSellbase();
+  const [store, setStore] = useState<Awaited<ReturnType<typeof sellbase.store.get>> | null>(null);
+  const [storeLoading, setStoreLoading] = useState(true);
+  const [consent, setConsent] = useState(false);
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState<Address>({
     first_name: '',
@@ -39,41 +49,80 @@ export function Checkout({
   const [rateId, setRateId] = useState<string | null>(null);
   const [payMode, setPayMode] = useState<'full' | 'deposit'>('full');
 
+  useEffect(() => {
+    let active = true;
+    setStoreLoading(true);
+    void sellbase.store
+      .get()
+      .then((info) => {
+        if (active) setStore(info);
+      })
+      .catch(() => {
+        if (active) setStore(null);
+      })
+      .finally(() => {
+        if (active) setStoreLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sellbase]);
+
+  const requiredConsent = store?.checkout.required_consent ?? null;
+  useEffect(() => setConsent(false), [requiredConsent]);
   const needsShipping = Boolean(cart.cart?.requires_shipping);
+  const hostedShipping =
+    needsShipping && store?.checkout.shipping_mode === 'stripe_hosted' && payMode === 'full';
+  const merchantShipping = needsShipping && !hostedShipping;
   const addressReady = Boolean(
     address.line1 && address.city && address.postal_code && address.country,
   );
 
   // Re-quote shipping only when the address settles, not on every keystroke.
   useEffect(() => {
+    if (hostedShipping) {
+      setQuotedAddress(undefined);
+      return;
+    }
     const t = setTimeout(() => setQuotedAddress(addressReady ? address : undefined), 500);
     return () => clearTimeout(t);
-  }, [address, addressReady]);
+  }, [address, addressReady, hostedShipping]);
 
-  const rates = useShippingRates(needsShipping ? cart.token : null, quotedAddress);
+  const rates = useShippingRates(
+    merchantShipping && !storeLoading ? cart.token : null,
+    quotedAddress,
+  );
   const options = rates.data?.rates ?? [];
   const rate = options.find((r) => r.id === rateId) ?? null;
   useEffect(() => {
-    if (!rateId && options[0]) setRateId(options[0].id);
+    if (!options.some((option) => option.id === rateId)) setRateId(options[0]?.id ?? null);
   }, [options, rateId]);
 
-  if (cart.isLoading) return <p aria-busy="true">Cargando…</p>;
+  if (cart.isLoading || storeLoading) return <p aria-busy="true">Cargando…</p>;
   if (!cart.cart || cart.cart.items.length === 0) return <p>Tu carrito está vacío.</p>;
   const totals = cart.cart.totals;
-  const shippingAmount = needsShipping ? (rate?.amount ?? 0) : 0;
-  const addressRequired = needsShipping && (rate?.requires_address ?? true);
+  const shippingAmount = merchantShipping ? (rate?.amount ?? 0) : 0;
+  const addressRequired = merchantShipping && (rate?.requires_address ?? true);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!cart.token) return;
+    if (
+      !cart.token ||
+      checkout.isPending ||
+      (requiredConsent && !consent) ||
+      (merchantShipping && (!rate || rates.isFetching))
+    )
+      return;
     const origin = window.location.origin;
     await checkout
       .start({
         cart_token: cart.token,
         email,
-        ...(needsShipping && rateId ? { shipping_rate_id: rateId } : {}),
+        ...(hostedShipping ? { shipping_mode: 'stripe_hosted' as const } : {}),
+        ...(merchantShipping && rateId ? { shipping_rate_id: rateId } : {}),
         ...(addressRequired ? { shipping_address: address } : {}),
         ...(payMode === 'deposit' ? { pay_mode: 'deposit' as const } : {}),
+        ...(requiredConsent ? { consents: [requiredConsent] } : {}),
         success_url: `${origin}${successPath}`,
         cancel_url: `${origin}${cancelPath}`,
       })
@@ -111,7 +160,14 @@ export function Checkout({
           </label>
         </section>
 
-        {needsShipping && (
+        {hostedShipping && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-lg font-semibold">Envío</h2>
+            <p className="text-sm">Elige la entrega e ingresa tu dirección en Stripe.</p>
+          </section>
+        )}
+
+        {merchantShipping && (
           <section className="flex flex-col gap-3">
             <h2 className="text-lg font-semibold">Envío</h2>
             {options.length > 0 && (
@@ -193,11 +249,19 @@ export function Checkout({
           {needsShipping && (
             <div className="flex justify-between">
               <dt>Envío</dt>
-              <dd>{rate ? (shippingAmount ? cart.format(shippingAmount) : 'Gratis') : '—'}</dd>
+              <dd>
+                {hostedShipping
+                  ? 'Se elige en Stripe'
+                  : rate
+                    ? shippingAmount
+                      ? cart.format(shippingAmount)
+                      : 'Gratis'
+                    : '—'}
+              </dd>
             </div>
           )}
           <div className="flex justify-between text-base font-semibold">
-            <dt>Total</dt>
+            <dt>{hostedShipping ? 'Importe provisional' : 'Total'}</dt>
             <dd data-testid="checkout-total">
               {cart.format(totals.total_amount + shippingAmount)}
             </dd>
@@ -217,6 +281,11 @@ export function Checkout({
             </div>
           )}
         </dl>
+        {hostedShipping && (
+          <p className="text-sm text-[var(--sb-muted)]">
+            El total final se muestra en Stripe después de elegir la entrega.
+          </p>
+        )}
         {totals.deposit_amount !== null && (
           <fieldset className="flex flex-col gap-2 text-sm">
             <legend className="mb-1 font-medium">¿Cómo quieres pagar?</legend>
@@ -236,9 +305,22 @@ export function Checkout({
                 checked={payMode === 'full'}
                 onChange={() => setPayMode('full')}
               />
-              Total ({cart.format(totals.total_amount + shippingAmount)})
+              {hostedShipping
+                ? 'Total (importe final en Stripe)'
+                : `Total (${cart.format(totals.total_amount + shippingAmount)})`}
             </label>
           </fieldset>
+        )}
+        {requiredConsent && (
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              required
+              checked={consent}
+              onChange={(e) => setConsent(e.target.checked)}
+            />
+            {requiredConsent}
+          </label>
         )}
         {checkout.error && (
           <p role="alert" className="text-sm text-[var(--sb-danger)]">
@@ -247,10 +329,18 @@ export function Checkout({
         )}
         <button
           type="submit"
-          disabled={checkout.isPending || (needsShipping && !rateId)}
+          disabled={
+            checkout.isPending ||
+            (Boolean(requiredConsent) && !consent) ||
+            (merchantShipping && (!rate || rates.isFetching))
+          }
           className="rounded-[var(--sb-radius)] bg-[var(--sb-primary)] py-3 font-medium text-[var(--sb-primary-fg)] disabled:opacity-50"
         >
-          {checkout.isPending ? 'Redirigiendo al pago…' : 'Pagar'}
+          {checkout.isPending
+            ? 'Redirigiendo al pago…'
+            : hostedShipping
+              ? 'Continuar a Stripe'
+              : 'Pagar'}
         </button>
         <p className="text-center text-xs text-[var(--sb-muted)]">
           Pago seguro. Tu pedido se confirma al completar el pago.
