@@ -6,6 +6,7 @@ import { kickJobs } from './jobs.js';
 import { completeLiveCheck } from './stripe-live.js';
 import { recordCheckoutProviderState } from './checkout-lifecycle.js';
 import { recordIssuedOrderPayment } from './order-payment-links.js';
+import { prepareHostedShipping, reconcileHostedShipping } from './hosted-shipping.js';
 
 /**
  * Payment provider webhooks (SPEC §8 step 3). Signature first, then the event id is
@@ -46,6 +47,9 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         );
       });
       const normalized = adapter.mapEvent(event);
+      const shippingRate = normalized?.type === 'checkout.paid'
+        ? await prepareHostedShipping(deps, storeId, adapter, normalized)
+        : null;
 
       const outcome = await deps.sql.begin(async (tx) => {
         const fresh = await tx`
@@ -58,6 +62,9 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
              set config = config || ${tx.json({ last_webhook_at: deps.now().toISOString(), ...(event.livemode !== undefined ? { last_webhook_livemode: event.livemode } : {}) } as never)}
            where store_id = ${storeId} and provider = ${provider}`;
         if (!normalized) return 'ignored';
+        const selectedShipping = normalized.type === 'checkout.paid'
+          ? await reconcileHostedShipping(tx, storeId, provider, normalized, shippingRate)
+          : null;
         if ('checkout_session_id' in normalized) {
           await recordCheckoutProviderState(tx, {
             storeId,
@@ -89,6 +96,12 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
                 raw: normalized.raw,
               } as never,
             )})`;
+            if (selectedShipping) {
+              await tx`
+                update sellbase.orders
+                   set metadata = metadata || ${tx.json({ shipping_selection: selectedShipping } as never)}
+                 where checkout_session_id = ${normalized.checkout_session_id} and store_id = ${storeId}`;
+            }
             return 'order_placed';
           case 'order.balance_paid':
             return recordIssuedOrderPayment(tx, storeId, provider, normalized);
@@ -129,3 +142,4 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
 
   return app;
 }
+

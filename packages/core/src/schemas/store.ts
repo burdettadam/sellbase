@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { bps, countryCode, currency, email, id, locale, slug, timestamp } from './common.js';
+import { amount, bps, countryCode, currency, email, id, locale, slug, timestamp } from './common.js';
 
 export const staffRole = z.enum(['owner', 'admin', 'staff']);
 export type StaffRole = z.infer<typeof staffRole>;
@@ -34,10 +34,34 @@ export const taxSettings = z.object({
 });
 export type TaxSettings = z.infer<typeof taxSettings>;
 
+/** Predetermined delivery choices; destination-dependent rates keep merchant shipping. */
+export const stripeHostedShippingSettings = z.object({
+  allowed_countries: z.array(countryCode).min(1).max(250)
+    .refine((values) => new Set(values).size === values.length, 'Countries must be unique.'),
+  options: z.array(z.object({
+    id: z.string().min(1).max(80).regex(/^[a-zA-Z0-9_-]+$/),
+    label: z.string().trim().min(1).max(100),
+    amount,
+  })).min(1).max(5)
+    .refine((values) => new Set(values.map((value) => value.id)).size === values.length,
+      'Shipping option ids must be unique.'),
+});
+export type StripeHostedShippingSettings = z.infer<typeof stripeHostedShippingSettings>;
+
+const checkoutSettings = z.object({
+  required_consent: z.string().min(3).max(300).nullable().optional().describe(
+    'A checkbox the buyer must accept to pay; its text is stored with the order.',
+  ),
+  stripe_hosted_shipping: stripeHostedShippingSettings.nullable().optional().describe(
+    'Opt-in Stripe address and fixed delivery selection. Omit or set null to disable.',
+  ),
+}).loose();
+
 export const storeSettings = z
   .object({
     tax: taxSettings.default({ mode: 'inclusive', rate_bps: 0, applies_to_shipping: true }),
     auto_label: z.boolean().default(false),
+    checkout: checkoutSettings.optional(),
     brand_color: z
       .string()
       .regex(/^#[0-9a-fA-F]{6}$/)
@@ -76,18 +100,7 @@ export const storeSettingsPatch = z
     brand_color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
     shipping: z.record(z.string(), z.unknown()),
     site_url: z.url().describe('The storefront; default landing page after payment links.'),
-    checkout: z
-      .object({
-        required_consent: z
-          .string()
-          .min(3)
-          .max(300)
-          .nullable()
-          .describe(
-            'A checkbox the buyer must accept to pay, e.g. "Confirmo que soy mayor de 18 años". Stored with the order.',
-          ),
-      })
-      .partial(),
+    checkout: checkoutSettings.partial(),
     abandoned_checkout: z
       .object({
         auto_email: z.boolean().describe('Email buyers who left without paying, once.'),
@@ -139,3 +152,4 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 export const webhookEvent = z.enum(WEBHOOK_EVENTS);
 export type WebhookEvent = z.infer<typeof webhookEvent>;
+
