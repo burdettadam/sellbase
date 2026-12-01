@@ -23,8 +23,13 @@ status and recognized Sellbase claim metadata.
 Before a webhook transaction, read the local payment/refund fingerprint, then
 retrieve the current Refund with its PaymentIntent expanded. Provider I/O holds
 no database connection or lock. Inside the transaction, lock the order and
-compare the fingerprint again using the full PostgreSQL updated_at text value.
-If another writer changed a refund or inserted a claim while the provider read
+compare the fingerprint again using the PostgreSQL xmin and ctid tuple version.
+Every accepted provider observation updates the refund row, including unchanged
+financial states, so it supersedes older in-flight reads without duplicate
+timeline, audit or outbox effects. The tuple fence is independent of the
+updated_at trigger's transaction-start timestamp. Physical tuple maintenance can
+cause a safe retry; this fence is used only across a bounded in-flight read.
+If another writer observed or changed a refund, or inserted a claim while the provider read
 was in flight, reject the observation and roll back the receipt. Delivery retry
 retrieves current state again.
 

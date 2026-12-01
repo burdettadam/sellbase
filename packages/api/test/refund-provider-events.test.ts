@@ -194,6 +194,33 @@ describe('provider refund reconciliation', () => {
     expect((await f.state()).ledger?.amount_refunded).toBe(2500);
   });
 
+  it.each(['pending', 'failed'] as const)(
+    'rejects an old %s observation after a newer unchanged success is accepted',
+    async (staleStatus) => {
+      const f = await fixture();
+      expect((await f.send()).status).toBe(200);
+      f.current.status = staleStatus;
+      const stale = await prepareProviderRefund(
+        f.store.deps, f.store.storeId, 'stripe', f.store.payments.adapter, f.event().data,
+      );
+      if (!stale) throw new Error('Missing prepared refund');
+
+      // The fresh provider read confirms the already-recorded success. It must
+      // still supersede the older in-flight observation without another effect.
+      f.current.status = 'succeeded';
+      const before = await f.state();
+      expect((await f.send()).body.outcome).toBe('refund_unchanged');
+      await expect(sql.begin((tx) =>
+        recordProviderRefund(tx, f.store.storeId, 'stripe', stale, 'evt_stale_noop'),
+      )).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      const after = await f.state();
+      expect(after.ledger).toEqual(before.ledger);
+      expect(after.refunds).toEqual(before.refunds);
+      expect(after.events).toEqual(before.events);
+      expect(after.audits).toEqual(before.audits);
+    },
+  );
+
   it('reconciles a lost create response through its explicit claim and replays the original request', async () => {
     const f = await fixture();
     const provider = vi.spyOn(f.store.payments.adapter, 'refund').mockImplementationOnce(async (input) => {
