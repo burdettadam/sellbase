@@ -18,4 +18,4 @@ Run existing adapter tests plus focused SDK transport regressions for API/authen
 
 ## Status
 
-Implementation and focused test cases are prepared. Native execution is pending; no tests have been run in the cloud editing environment. Record results after native execution. Mock provider tests do not demonstrate live Stripe or Supabase behavior.
+Implementation and focused test cases are prepared. Native typecheck, after building core, found that the newest SDK Checkout type omits the pinned API's payment_method_types field. A narrow Stripe2024CheckoutParams intersection preserves the card-only wire contract; native recheck and tests remain pending. No tests have been run in the cloud editing environment. Mock provider tests do not demonstrate live Stripe or Supabase behavior.
