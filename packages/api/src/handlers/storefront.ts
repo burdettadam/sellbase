@@ -1,4 +1,4 @@
-import { planCheckout, routes, sellbaseError } from '@sellbase/core';
+import { calculateTotals, planCheckout, routes, sellbaseError } from '@sellbase/core';
 import type { Hono } from 'hono';
 import { randomToken, sha256Hex } from '../auth.js';
 import type { Deps } from '../deps.js';
@@ -12,6 +12,7 @@ import {
   cartView,
   loadCart,
   loadCartLines,
+  loadCartPricing,
   loadDiscounts,
   loadStore,
 } from '../pricing-context.js';
@@ -211,17 +212,39 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
   });
 
   register(app, deps, options, routes.cartShippingRates, async ({ storeId, params, body }) => {
-    const view = await cartView(sql, storeId, params.token, deps.now());
-    if (!view.requires_shipping) return { rates: [] };
+    const { cart, lines, pricing, totals } = await loadCartPricing(
+      sql,
+      storeId,
+      params.token,
+      deps.now(),
+    );
+    if (!lines.some((line) => line.product_type === 'physical' && line.requires_shipping))
+      return { rates: [] };
     const shipping = await deps.shipping(storeId);
     const rates = await shipping.quote({
       from: null,
       to: body.address ?? null,
       parcels: [],
-      currency: view.currency,
-      subtotal_amount: view.totals.subtotal_amount - view.totals.discount_amount,
+      currency: cart.currency,
+      subtotal_amount: totals.subtotal_amount - totals.discount_amount,
     });
-    return { rates };
+    return {
+      rates: rates.map((rate) => {
+        const quoted = calculateTotals({ ...pricing, shipping_amount: rate.amount });
+        return {
+          ...rate,
+          totals: {
+            currency: quoted.currency,
+            subtotal_amount: quoted.subtotal_amount,
+            discount_amount: quoted.discount_amount,
+            shipping_amount: quoted.shipping_amount,
+            tax_amount: quoted.tax_amount,
+            tax_mode: quoted.tax_mode,
+            total_amount: quoted.total_amount,
+          },
+        };
+      }),
+    };
   });
 
   // ── Checkout ───────────────────────────────────────────────────────────────

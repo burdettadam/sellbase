@@ -83,6 +83,34 @@ describe('route contracts', () => {
     const older = Object.fromEntries(Object.entries(physical).filter(([key]) => key !== 'hs_code'));
     expect(adminVariantView.shape.physical.parse(older)).not.toHaveProperty('hs_code');
   });
+
+  it('retains shipping quote totals and accepts older rates without totals', () => {
+    const rate = {
+      id: 'manual:flat',
+      carrier: 'manual',
+      service: 'Delivery',
+      amount: 9900,
+      currency: 'USD',
+      requires_address: true,
+    };
+    const totals = {
+      currency: 'USD',
+      subtotal_amount: 34900,
+      discount_amount: 0,
+      shipping_amount: 9900,
+      tax_mode: 'inclusive',
+      tax_amount: 6179,
+      total_amount: 44800,
+    };
+    const response = routes.cartShippingRates.response;
+    expect(response.parse({ rates: [rate] })).toEqual({ rates: [rate] });
+    expect(response.parse({ rates: [{ ...rate, totals }] })).toEqual({
+      rates: [{ ...rate, totals }],
+    });
+    expect(
+      response.safeParse({ rates: [{ ...rate, totals: { ...totals, tax_amount: -1 } }] }).success,
+    ).toBe(false);
+  });
 });
 
 describe('buildOpenApi', () => {

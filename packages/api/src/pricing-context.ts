@@ -193,18 +193,13 @@ export function depositDue(
   }, 0);
 }
 
-/** The cart as the storefront sees it, with totals always computed on the server. */
-export async function cartView(
-  sql: Sql,
-  storeId: string,
-  token: string,
-  now: Date,
-): Promise<CartView> {
+/** Load cart pricing inputs once for cart views and per-option shipping previews. */
+export async function loadCartPricing(sql: Sql, storeId: string, token: string, now: Date) {
   const store = await loadStore(sql, storeId);
   const cart = await loadCart(sql, storeId, token);
   const lines = await loadCartLines(sql, cart.id);
   const discounts = await loadDiscounts(sql, storeId, cart.discount_codes, now);
-  const totals = calculateTotals({
+  const pricing: PricingInput = {
     currency: cart.currency,
     lines: lines.map((l) => ({
       id: l.cart_item_id,
@@ -215,7 +210,18 @@ export async function cartView(
     })),
     discounts,
     tax: store.tax,
-  });
+  };
+  return { cart, lines, pricing, totals: calculateTotals(pricing) };
+}
+
+/** The cart as the storefront sees it, with totals always computed on the server. */
+export async function cartView(
+  sql: Sql,
+  storeId: string,
+  token: string,
+  now: Date,
+): Promise<CartView> {
+  const { cart, lines, totals } = await loadCartPricing(sql, storeId, token, now);
   return {
     token: cart.token,
     currency: cart.currency,

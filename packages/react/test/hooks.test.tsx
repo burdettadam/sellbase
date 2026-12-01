@@ -7,15 +7,17 @@ import {
   useCart,
   useCheckoutStatus,
   useProducts,
+  useShippingRates,
 } from '../src/index.js';
 
 /** Minimal in-memory API: one product, carts keyed by token. */
-function fakeApi() {
+function fakeApi(beforeShippingResponse?: () => Promise<void>) {
   const carts = new Map<
     string,
     { status: string; items: { id: string; variant_id: string; quantity: number }[] }
   >();
   let n = 0;
+  const shippingCalls: string[] = [];
   const view = (token: string) => {
     const c = carts.get(token)!;
     const total = c.items.reduce((s, i) => s + i.quantity * 1000, 0);
@@ -26,7 +28,7 @@ function fakeApi() {
       email: null,
       discount_codes: [],
       rejected_discounts: [],
-      requires_shipping: false,
+      requires_shipping: true,
       items: c.items.map((i) => ({
         ...i,
         product_id: 'p',
@@ -79,6 +81,23 @@ function fakeApi() {
           },
           404,
         );
+      if (path.endsWith('/shipping-rates') && init.method === 'POST') {
+        shippingCalls.push(token);
+        const amount = view(token).totals.total_amount >= 2000 ? 0 : 500;
+        await beforeShippingResponse?.();
+        return json({
+          rates: [
+            {
+              id: 'manual',
+              carrier: 'manual',
+              service: 'Delivery',
+              amount,
+              currency: 'MXN',
+              requires_address: false,
+            },
+          ],
+        });
+      }
       if (m[2] && init.method === 'POST')
         cart.items.push({
           id: `i${cart.items.length}`,
@@ -89,7 +108,7 @@ function fakeApi() {
     }
     return json({ error: { code: 'NOT_FOUND', message: 'no route', hint: '', details: {} } }, 404);
   }) as typeof globalThis.fetch;
-  return { fetch, carts };
+  return { fetch, carts, shippingCalls };
 }
 
 let api: ReturnType<typeof fakeApi>;
@@ -149,6 +168,68 @@ describe('useCart', () => {
     window.localStorage.setItem('sellbase_cart_token', 'missing-token-xxxxxxxxxxxx');
     renderHook(() => useCart(), { wrapper });
     await waitFor(() => expect(window.localStorage.getItem('sellbase_cart_token')).toBeNull());
+  });
+});
+
+describe('shipping quotes after cart changes', () => {
+  it('refreshes an active shipping quote when a cart mutation changes the amount', async () => {
+    const { result } = renderHook(
+      () => {
+        const cart = useCart();
+        return { cart, rates: useShippingRates(cart.token) };
+      },
+      { wrapper },
+    );
+    await act(() => result.current.cart.addItem('v1'));
+    await waitFor(() => expect(result.current.rates.data?.rates[0]?.amount).toBe(500));
+    const before = api.shippingCalls.length;
+    await act(() => result.current.cart.addItem('v2'));
+    await waitFor(() => expect(result.current.cart.itemCount).toBe(2));
+    await waitFor(() => expect(result.current.rates.data?.rates[0]?.amount).toBe(0));
+    expect(api.shippingCalls).toHaveLength(before + 1);
+  });
+
+  it('replaces an initial in-flight quote and ignores its late response after a cart mutation', async () => {
+    let releaseFirst!: () => void;
+    const firstResponse = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let first = true;
+    api = fakeApi(async () => {
+      if (!first) return;
+      first = false;
+      await firstResponse;
+    });
+    const token = 'c'.repeat(24);
+    api.carts.set(token, {
+      status: 'open',
+      items: [{ id: 'i0', variant_id: 'v1', quantity: 1 }],
+    });
+    window.localStorage.setItem('sellbase_cart_token', token);
+    const { result, unmount } = renderHook(
+      () => {
+        const cart = useCart();
+        return { cart, rates: useShippingRates(cart.token) };
+      },
+      { wrapper },
+    );
+    try {
+      await waitFor(() => expect(result.current.cart.itemCount).toBe(1));
+      await waitFor(() => expect(api.shippingCalls).toHaveLength(1));
+      expect(result.current.rates.data).toBeUndefined();
+      await act(() => result.current.cart.addItem('v2'));
+      await waitFor(() => expect(result.current.rates.data?.rates[0]?.amount).toBe(0));
+      expect(api.shippingCalls).toHaveLength(2);
+      await act(async () => {
+        releaseFirst();
+        await firstResponse;
+      });
+      expect(result.current.rates.data?.rates[0]?.amount).toBe(0);
+      expect(result.current.rates.isFetching).toBe(false);
+    } finally {
+      releaseFirst();
+      unmount();
+    }
   });
 });
 
