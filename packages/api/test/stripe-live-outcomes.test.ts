@@ -122,7 +122,11 @@ describe('live-check refund outcomes', () => {
         idempotency_key: `live-check-refund-${f.event.data.live_check_id}`,
       }),
     );
-    expect(await f.state()).toMatchObject({ status: 'refunded', provider_refund_id: 're_1' });
+    const accepted = await provider.mock.results[0]!.value;
+    expect(await f.state()).toMatchObject({
+      status: 'refunded',
+      provider_refund_id: accepted.provider_refund_id,
+    });
     expect((await f.state())?.refunded_at).toBeTruthy();
     expect(await f.doctor()).toMatchObject({ status: 'ok' });
     await sendWebhook(f.store, f.event);
