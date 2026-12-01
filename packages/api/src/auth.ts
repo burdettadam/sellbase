@@ -130,5 +130,7 @@ export function authorize(actor: Actor | null, auth: RouteAuth): Actor | null {
   return actor;
 }
 
-export const actorRef = (actor: Actor | null) =>
+export const actorRef = (
+  actor: Actor | null,
+): { actor_type: Actor['type'] | 'system'; actor_id: string | null } =>
   actor ? { actor_type: actor.type, actor_id: actor.id } : { actor_type: 'system', actor_id: null };
