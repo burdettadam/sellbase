@@ -19,3 +19,11 @@ The source-editing agent will not run tests. The release owner runs affected typ
 ## Español
 
 Los componentes solo delegan los códigos a Stripe cuando la tienda y el carrito anuncian compatibilidad, la moneda coincide y se paga el total. Los anticipos y carritos incompatibles conservan el flujo de la tienda. Se oculta la entrada local en carritos compatibles, se bloquea su envío programático y se conserva la opción de quitar códigos existentes. Los importes se muestran como provisionales y el servidor valida la elegibilidad y los importes. La aceptación alojada en Stripe TEST y la apertura de ventas siguen siendo etapas separadas.
+
+## Merchant delivery total correction found during adoption
+
+The common checkout summaries currently add a merchant delivery amount to the cart-only total. Replace that browser arithmetic with the selected shipping rate's authoritative `totals`, matching the private checkout contract. Check quote currency; suppress stale, missing or refreshing quoted totals and tell the buyer that the final amount is confirmed at payment. Keep an item-only provisional amount for hosted delivery and the deposit limit for Stripe promotions.
+
+Add actual web-component DOM/request regressions with independently supplied exclusive-tax and free-shipping-discount quotes, plus missing/wrong-currency and refreshed-quote behavior. Preserve registry/Next example equality and existing provider-mode request gates. The release owner runs native tests, typechecks and builds; this edit does not deploy or execute a payment.
+
+Corrección adicional: para el envío gestionado por la tienda, mostrar los impuestos y el total de la cotización del servidor, sin sumar importes en el navegador. Ocultar importes definitivos cuando falte una cotización válida o se esté actualizando.
