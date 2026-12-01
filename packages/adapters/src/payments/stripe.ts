@@ -403,6 +403,7 @@ export function stripePayments(options: {
         obj.metadata?.sellbase_shipping_mode === 'stripe_hosted' &&
         (!obj.metadata.sellbase_checkout_session_id ||
           !obj.metadata.sellbase_store_id ||
+          obj.client_reference_id !== obj.metadata.sellbase_checkout_session_id ||
           obj.metadata.sellbase_payment_kind !== undefined ||
           obj.metadata.sellbase_order_id !== undefined)
       ) {

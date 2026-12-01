@@ -31,7 +31,7 @@ const checkout = () => Response.json({
 });
 
 describe('Stripe hosted shipping creation', () => {
-  it('sends every final-price option including free shipping and its immutable checkout bindings', async () => {
+  it('sends every final-price option including free shipping with its checkout bindings', async () => {
     const network = vi.fn<typeof fetch>().mockResolvedValue(checkout());
     const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network, now: () => now });
     await adapter.createCheckout(input);
@@ -191,6 +191,7 @@ describe('Stripe signed hosted shipping evidence', () => {
     expect(adapter.mapEvent(event)).toMatchObject({
       type: 'checkout.paid', amount: 3250,
       shipping: {
+        store_id: 'store-shipping', checkout_session_id: 'checkout-shipping',
         provider_rate_id: 'shr_express', amount: 750, line_amount: 2500,
         tax_amount: 0, discount_amount: 0,
         address: {
@@ -214,6 +215,8 @@ describe('Stripe signed hosted shipping evidence', () => {
   });
 
   it.each([
+    { name: 'mismatched client reference', fields: { client_reference_id: 'checkout-other' } },
+    { name: 'missing client reference', fields: { client_reference_id: null } },
     { name: 'missing selected rate', fields: { shipping_cost: { ...paidObject().shipping_cost, shipping_rate: null } } },
     { name: 'wrong provider object', fields: { shipping_cost: { ...paidObject().shipping_cost, shipping_rate: 'price_wrong' } } },
     { name: 'missing shipping cost', fields: { shipping_cost: null } },
