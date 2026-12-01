@@ -100,6 +100,19 @@ describe('Stripe refund normalization', () => {
     );
   });
 
+  it('retains the expanded live-check marker for the separate verification workflow', () => {
+    expect(
+      stripeRefund(
+        refund({
+          payment_intent: {
+            id: 'pi_live',
+            metadata: { sellbase_store_id: storeId, sellbase_payment_kind: 'live_check' },
+          },
+        }),
+      ),
+    ).toMatchObject({ payment_store_id: storeId, payment_kind: 'live_check' });
+  });
+
   it('ignores unrelated event types and legacy Charge refunds without a Sellbase claim', () => {
     expect(mapStripeRefundEvent(event({}, 'charge.refunded'))).toBeNull();
     expect(mapStripeRefundEvent(event(refund({ payment_intent: null })))).toBeNull();

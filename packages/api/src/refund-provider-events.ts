@@ -142,6 +142,7 @@ export async function prepareProviderRefund(
     throw invalid('The refund payment belongs to another store.');
   }
   if (!payment) {
+    if (current.payment_kind === 'live_check' && !current.refund_id) return null;
     if (current.store_id === storeId || current.payment_store_id === storeId) {
       throw sellbaseError(
         'INTERNAL_ERROR',

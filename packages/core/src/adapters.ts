@@ -103,6 +103,8 @@ export interface ProviderRefund {
   store_id?: string;
   /** Store marker on an expanded payment, used only to detect not-yet-recorded payments. */
   payment_store_id?: string;
+  /** Live-verification charges have no order ledger and are reconciled separately. */
+  payment_kind?: 'live_check';
   notify_customer?: boolean;
 }
 
