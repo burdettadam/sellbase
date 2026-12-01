@@ -4,6 +4,7 @@
  * Sellbase · checkout
  * Email, consent, shipping and order summary, then redirects to the payment provider.
  * Configured Stripe-hosted shipping collects the address and delivery choice on Stripe.
+ * Eligible full-payment carts can also enter provider-managed promo codes on Stripe.
  * The order is created by the payment webhook, never by this page. `successPath` must exist (e.g. /gracias) and should call
  * `useCart().clear()`.
  * AI: restyle and reorder fields freely; keep the fields the API requires (email, and the
@@ -71,6 +72,12 @@ export function Checkout({
     cart.cart?.currency === store.currency &&
     payMode === 'full';
   const merchantShipping = needsShipping && !hostedShipping;
+  const stripeDiscountsAvailable =
+    store?.checkout.discount_mode === 'stripe_hosted' &&
+    cart.cart?.discount_mode === 'stripe_hosted' &&
+    cart.cart.currency === store.currency;
+  const hostedDiscounts = stripeDiscountsAvailable && payMode === 'full';
+  const hostedPricing = hostedShipping || hostedDiscounts;
   const addressReady = Boolean(
     address.line1 && address.city && address.postal_code && address.country,
   );
@@ -116,6 +123,7 @@ export function Checkout({
         cart_token: cart.token,
         email,
         ...(hostedShipping ? { shipping_mode: 'stripe_hosted' as const } : {}),
+        ...(hostedDiscounts ? { discount_mode: 'stripe_hosted' as const } : {}),
         ...(merchantShipping && rateId ? { shipping_rate_id: rateId } : {}),
         ...(addressRequired ? { shipping_address: address } : {}),
         ...(payMode === 'deposit' ? { pay_mode: 'deposit' as const } : {}),
@@ -161,6 +169,13 @@ export function Checkout({
           <section className="flex flex-col gap-3">
             <h2 className="text-lg font-semibold">Envío</h2>
             <p className="text-sm">Elige la entrega e ingresa tu dirección en Stripe.</p>
+          </section>
+        )}
+
+        {hostedDiscounts && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-lg font-semibold">Códigos promocionales</h2>
+            <p className="text-sm">Ingresa un código promocional en Stripe.</p>
           </section>
         )}
 
@@ -258,14 +273,14 @@ export function Checkout({
             </div>
           )}
           <div className="flex justify-between text-base font-semibold">
-            <dt>{hostedShipping ? 'Importe provisional' : 'Total'}</dt>
+            <dt>{hostedPricing ? 'Importe provisional' : 'Total'}</dt>
             <dd data-testid="checkout-total">
               {cart.format(totals.total_amount + shippingAmount)}
             </dd>
           </div>
           {totals.tax_amount > 0 && totals.tax_mode === 'inclusive' && (
             <div className="flex justify-between text-xs text-[var(--sb-muted)]">
-              <dt>Impuestos</dt>
+              <dt>{hostedDiscounts ? 'Impuestos estimados' : 'Impuestos'}</dt>
               <dd>Incluidos</dd>
             </div>
           )}
@@ -278,9 +293,9 @@ export function Checkout({
             </div>
           )}
         </dl>
-        {hostedShipping && (
+        {hostedPricing && (
           <p className="text-sm text-[var(--sb-muted)]">
-            El total final se muestra en Stripe después de elegir la entrega.
+            Revisa el total final en Stripe antes de confirmar el pago.
           </p>
         )}
         {totals.deposit_amount !== null && (
@@ -302,11 +317,17 @@ export function Checkout({
                 checked={payMode === 'full'}
                 onChange={() => setPayMode('full')}
               />
-              {hostedShipping
+              {hostedPricing
                 ? 'Total (importe final en Stripe)'
                 : `Total (${cart.format(totals.total_amount + shippingAmount)})`}
             </label>
           </fieldset>
+        )}
+        {stripeDiscountsAvailable && totals.deposit_amount !== null && (
+          <p className="text-sm text-[var(--sb-muted)]">
+            Los códigos promocionales de Stripe solo se aplican al pagar el total; los
+            anticipos conservan los descuentos de la tienda.
+          </p>
         )}
         {requiredConsent && (
           <label className="flex items-start gap-2 text-sm">
@@ -335,7 +356,7 @@ export function Checkout({
         >
           {checkout.isPending
             ? 'Redirigiendo al pago…'
-            : hostedShipping
+            : hostedPricing
               ? 'Continuar a Stripe'
               : 'Pagar'}
         </button>

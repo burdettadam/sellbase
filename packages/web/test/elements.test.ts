@@ -5,6 +5,10 @@ import { resetStore } from '../src/store.js';
 /** In-memory storefront API: two products, carts by token. */
 let requiredConsent: string | null = null;
 let shippingMode: 'merchant' | 'stripe_hosted' | undefined;
+let storeDiscountMode: 'merchant' | 'stripe_hosted' | undefined;
+let cartDiscountMode: 'merchant' | 'stripe_hosted' | undefined;
+let discountCodes: string[] = [];
+let cartTaxAmount = 0;
 let storeCurrency = 'MXN';
 let requiresShipping = true;
 let depositAmount: number | null = null;
@@ -94,7 +98,8 @@ function fakeApi() {
       currency: 'MXN',
       status: 'open',
       email: null,
-      discount_codes: [],
+      discount_codes: [...discountCodes],
+      ...(cartDiscountMode ? { discount_mode: cartDiscountMode } : {}),
       rejected_discounts: [],
       requires_shipping: requiresShipping,
       items: items.map((i) => ({
@@ -117,7 +122,7 @@ function fakeApi() {
         subtotal_amount: total,
         discount_amount: 0,
         shipping_amount: 0,
-        tax_amount: 0,
+        tax_amount: cartTaxAmount,
         tax_mode: 'inclusive',
         total_amount: total,
         deposit_amount: depositAmount,
@@ -159,6 +164,13 @@ function fakeApi() {
           },
         ],
       });
+    const discounts = /^\/storefront\/carts\/([^/]+)\/discounts(?:\/(.+))?$/.exec(path);
+    if (discounts) {
+      if (init.method === 'POST') discountCodes.push(body.code);
+      if (init.method === 'DELETE')
+        discountCodes = discountCodes.filter((code) => code !== decodeURIComponent(discounts[2] ?? ''));
+      return json(view(discounts[1] ?? ''));
+    }
     const cart = /^\/storefront\/carts\/([^/]+)$/.exec(path);
     if (cart) return json(view(cart[1] ?? ''));
     if (path === '/storefront/store')
@@ -171,6 +183,7 @@ function fakeApi() {
         checkout: {
           required_consent: requiredConsent,
           ...(shippingMode ? { shipping_mode: shippingMode } : {}),
+          ...(storeDiscountMode ? { discount_mode: storeDiscountMode } : {}),
         },
       });
     if (path === '/storefront/checkout') {
@@ -235,6 +248,10 @@ beforeAll(() => {
 beforeEach(() => {
   requiredConsent = null;
   shippingMode = undefined;
+  storeDiscountMode = undefined;
+  cartDiscountMode = undefined;
+  discountCodes = [];
+  cartTaxAmount = 0;
   storeCurrency = 'MXN';
   requiresShipping = true;
   depositAmount = null;
@@ -414,8 +431,8 @@ describe('Stripe-hosted shipping checkout', () => {
       );
       expect(root.textContent).toContain(
         locale === 'en'
-          ? 'Stripe will show the final total after you choose delivery.'
-          : 'El total final se muestra en Stripe después de elegir la entrega.',
+          ? 'Review your final total on Stripe before confirming payment.'
+          : 'Revisa el total final en Stripe antes de confirmar el pago.',
       );
       expect(
         root.querySelector('[data-total]')?.parentElement?.querySelector('dt')?.textContent,
@@ -548,6 +565,276 @@ describe('Stripe-hosted shipping checkout', () => {
     expect(api.checkouts[0]).not.toHaveProperty('shipping_address');
     expect(api.checkouts[0]).not.toHaveProperty('shipping_rate_id');
   });
+});
+
+describe('Stripe-hosted promotion UI', () => {
+  const discountCalls = () =>
+    api.fetchMock.mock.calls.filter(([url, init]) =>
+      url.endsWith('/discounts') && init?.method === 'POST',
+    );
+  const setInput = (root: ShadowRoot, name: string, value: string) => {
+    const el = root.querySelector<HTMLInputElement>(`[name="${name}"]`);
+    expect(el).not.toBeNull();
+    if (!el) throw new Error('Expected checkout input');
+    el.value = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const submit = (root: ShadowRoot) =>
+    root.querySelector('form[data-form="checkout"]')
+      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  const choosePayment = (root: ShadowRoot, value: 'full' | 'deposit') => {
+    const el = root.querySelector<HTMLInputElement>(`[name="pay_mode"][value="${value}"]`);
+    expect(el).not.toBeNull();
+    if (!el) throw new Error('Expected payment-mode input');
+    el.checked = true;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const stubRedirect = () => {
+    const assign = vi.fn();
+    vi.stubGlobal('location', {
+      ...window.location,
+      assign,
+      origin: 'https://tienda.test',
+      pathname: '/checkout',
+      search: '',
+    });
+    return assign;
+  };
+  const enable = () => {
+    storeDiscountMode = 'stripe_hosted';
+    cartDiscountMode = 'stripe_hosted';
+  };
+
+  it.each(['es', 'en'] as const)(
+    'hands digital-cart codes to Stripe only after consent and labels amounts provisional (%s)',
+    async (locale) => {
+      enable();
+      requiresShipping = false;
+      cartTaxAmount = 12000;
+      requiredConsent = 'Accept the current policy';
+      configure({ url: 'https://p.test/functions/v1/sellbase-api', anonKey: 'anon', locale });
+      const assign = stubRedirect();
+      await Sellbase.cart.add('v1', 1);
+      document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+      await settle();
+      const root = shadow('sellbase-checkout');
+      expect(root.textContent).toContain(
+        locale === 'en' ? 'Enter a promo code on Stripe.' : 'Ingresa un código promocional en Stripe.',
+      );
+      expect(root.textContent).toContain(
+        locale === 'en'
+          ? 'Review your final total on Stripe before confirming payment.'
+          : 'Revisa el total final en Stripe antes de confirmar el pago.',
+      );
+      expect(root.textContent).toContain(
+        locale === 'en' ? 'Estimated included tax:' : 'Impuestos incluidos estimados:',
+      );
+      expect(root.querySelector('[data-total]')?.parentElement?.querySelector('dt')?.textContent)
+        .toBe(locale === 'en' ? 'Provisional amount' : 'Importe provisional');
+      expect(root.querySelector('[name="line1"]')).toBeNull();
+      expect(root.querySelector('[name="code"]')).toBeNull();
+      setInput(root, 'email', 'promo@test.dev');
+      submit(root);
+      await settle();
+      expect(api.checkouts).toHaveLength(0);
+      const consent = root.querySelector('[name="consent"]') as HTMLInputElement;
+      consent.checked = true;
+      consent.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(root.querySelector('button[type="submit"]')?.textContent)
+        .toBe(locale === 'en' ? 'Continue to Stripe' : 'Continuar a Stripe');
+      submit(root);
+      await settle();
+      expect(api.checkouts).toHaveLength(1);
+      expect(api.checkouts[0]).toMatchObject({
+        discount_mode: 'stripe_hosted',
+        email: 'promo@test.dev',
+        consents: ['Accept the current policy'],
+      });
+      for (const key of ['shipping_mode', 'shipping_address', 'promotion_code', 'discount_code'])
+        expect(api.checkouts[0]).not.toHaveProperty(key);
+      expect(discountCalls()).toHaveLength(0);
+      expect(assign).toHaveBeenCalledWith('https://checkout.stripe.test/x');
+    },
+  );
+
+  it('combines eligible promotions with hosted delivery and omits merchant fields', async () => {
+    enable();
+    shippingMode = 'stripe_hosted';
+    stubRedirect();
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    const root = shadow('sellbase-checkout');
+    expect(root.textContent).toContain('Ingresa un código promocional en Stripe.');
+    expect(root.textContent).toContain('Elige la entrega e ingresa tu dirección en Stripe.');
+    expect(root.querySelector('[name="line1"]')).toBeNull();
+    setInput(root, 'email', 'both@test.dev');
+    submit(root);
+    await settle();
+    expect(api.checkouts[0]).toMatchObject({
+      shipping_mode: 'stripe_hosted', discount_mode: 'stripe_hosted',
+    });
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_address');
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_rate_id');
+    expect(api.fetchMock.mock.calls.filter(([url]) => url.endsWith('/shipping-rates'))).toHaveLength(0);
+  });
+
+  it('keeps an authoritative merchant delivery choice when only promotions use Stripe', async () => {
+    enable();
+    stubRedirect();
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    const root = shadow('sellbase-checkout');
+    expect(root.textContent).toContain('Envío estándar');
+    expect(root.textContent).toContain('Ingresa un código promocional en Stripe.');
+    expect(root.textContent).toContain('Importe provisional');
+    setInput(root, 'email', 'manual-promo@test.dev');
+    setInput(root, 'first_name', 'Test');
+    setInput(root, 'line1', 'Test Street 1');
+    setInput(root, 'city', 'Test City');
+    setInput(root, 'postal_code', '12345');
+    submit(root);
+    await settle();
+    expect(api.checkouts[0]).toMatchObject({
+      discount_mode: 'stripe_hosted',
+      shipping_rate_id: 'manual:flat',
+      shipping_address: { line1: 'Test Street 1', postal_code: '12345', country: 'MX' },
+    });
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_mode');
+  });
+
+  it.each([
+    ['missing store flag', undefined, 'stripe_hosted', 'MXN'],
+    ['missing cart flag', 'stripe_hosted', undefined, 'MXN'],
+    ['merchant store', 'merchant', 'stripe_hosted', 'MXN'],
+    ['unsupported cart', 'stripe_hosted', 'merchant', 'MXN'],
+    ['currency mismatch', 'stripe_hosted', 'stripe_hosted', 'USD'],
+  ] as const)(
+    'retains legacy checkout for %s',
+    async (_label, storeMode, cartMode, currency) => {
+      storeDiscountMode = storeMode;
+      cartDiscountMode = cartMode;
+      storeCurrency = currency;
+      requiresShipping = false;
+      stubRedirect();
+      await Sellbase.cart.add('v1', 1);
+      document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+      await settle();
+      const root = shadow('sellbase-checkout');
+      expect(root.textContent).not.toContain('Ingresa un código promocional en Stripe.');
+      expect(root.textContent).not.toContain('Importe provisional');
+      setInput(root, 'email', 'legacy@test.dev');
+      submit(root);
+      await settle();
+      expect(api.checkouts).toHaveLength(1);
+      expect(api.checkouts[0]).not.toHaveProperty('discount_mode');
+    },
+  );
+
+  it('removes provider promotion mode for deposits and restores it for full-payment selection', async () => {
+    enable();
+    requiresShipping = false;
+    depositAmount = 20000;
+    stubRedirect();
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    const root = shadow('sellbase-checkout');
+    expect(root.textContent).toContain('Ingresa un código promocional en Stripe.');
+    choosePayment(root, 'deposit');
+    expect(root.textContent).not.toContain('Ingresa un código promocional en Stripe.');
+    expect(root.textContent).not.toContain('Importe provisional');
+    expect(root.textContent).toContain('solo se aplican al pagar el total');
+    choosePayment(root, 'full');
+    expect(root.textContent).toContain('Ingresa un código promocional en Stripe.');
+    expect(root.textContent).toContain('Importe provisional');
+    choosePayment(root, 'deposit');
+    setInput(root, 'email', 'deposit-promo@test.dev');
+    submit(root);
+    await settle();
+    expect(api.checkouts[0]).toMatchObject({ pay_mode: 'deposit' });
+    expect(api.checkouts[0]).not.toHaveProperty('discount_mode');
+    expect(discountCalls()).toHaveLength(0);
+  });
+
+  it.each(['es', 'en'] as const)(
+    'hides local cart entry but preserves existing-code removal and estimated tax (%s)',
+    async (locale) => {
+      enable();
+      discountCodes = ['OLD-CODE'];
+      cartTaxAmount = 12000;
+      configure({ url: 'https://p.test/functions/v1/sellbase-api', anonKey: 'anon', locale });
+      await Sellbase.cart.add('v1', 1);
+      Sellbase.cart.open();
+      await settle();
+      const root = shadow('sellbase-cart-drawer');
+      expect(root.querySelector('form[data-form="discount"]')).toBeNull();
+      expect(root.textContent).toContain(
+        locale === 'en' ? 'Enter a promo code on Stripe.' : 'Ingresa un código promocional en Stripe.',
+      );
+      expect(root.textContent).toContain(
+        locale === 'en' ? 'Estimated included tax:' : 'Impuestos incluidos estimados:',
+      );
+      expect(root.textContent).toContain(locale === 'en' ? 'Provisional amount' : 'Importe provisional');
+      const remove = root.querySelector<HTMLButtonElement>('[data-action="remove-code"]');
+      expect(remove?.dataset.code).toBe('OLD-CODE');
+      remove?.click();
+      await settle();
+      expect(api.fetchMock.mock.calls.filter(([url, init]) =>
+        url.endsWith('/discounts/OLD-CODE') && init?.method === 'DELETE',
+      )).toHaveLength(1);
+      expect(discountCalls()).toHaveLength(0);
+      expect(root.querySelector('[data-action="remove-code"]')).toBeNull();
+    },
+  );
+
+  it('blocks programmatic local-code submissions in both cart and checkout for a Stripe cart', async () => {
+    enable();
+    requiresShipping = false;
+    await Sellbase.cart.add('v1', 1);
+    Sellbase.cart.open();
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    for (const selector of ['sellbase-cart-drawer', 'sellbase-checkout']) {
+      const form = document.createElement('form');
+      form.dataset.form = 'discount';
+      form.innerHTML = '<input name="code" value="SHOULD-NOT-APPLY">';
+      shadow(selector).append(form);
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    }
+    await settle();
+    expect(discountCalls()).toHaveLength(0);
+    expect(api.checkouts).toHaveLength(0);
+  });
+
+  it.each([undefined, 'merchant'] as const)(
+    'keeps actual local apply/remove requests for %s cart capability',
+    async (mode) => {
+      storeDiscountMode = 'stripe_hosted';
+      cartDiscountMode = mode;
+      await Sellbase.cart.add('v1', 1);
+      Sellbase.cart.open();
+      await settle();
+      const root = shadow('sellbase-cart-drawer');
+      const code = root.querySelector<HTMLInputElement>('[name="code"]');
+      expect(code).not.toBeNull();
+      if (!code) throw new Error('Expected merchant discount input');
+      code.value = ' local-code ';
+      root.querySelector('form[data-form="discount"]')
+        ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await settle();
+      expect(discountCalls()).toHaveLength(1);
+      expect(JSON.parse(String(discountCalls()[0]?.[1]?.body))).toEqual({ code: 'LOCAL-CODE' });
+      const remove = root.querySelector<HTMLButtonElement>('[data-action="remove-code"]');
+      expect(remove?.dataset.code).toBe('LOCAL-CODE');
+      remove?.click();
+      await settle();
+      expect(api.fetchMock.mock.calls.filter(([url, init]) =>
+        url.endsWith('/discounts/LOCAL-CODE') && init?.method === 'DELETE',
+      )).toHaveLength(1);
+    },
+  );
 });
 
 describe('<sellbase-checkout-return>', () => {

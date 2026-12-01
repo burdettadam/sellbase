@@ -12,6 +12,7 @@ const FIELDS = ['first_name', 'line1', 'line2', 'city', 'state', 'postal_code', 
  * <sellbase-checkout></sellbase-checkout>: email, address (only when something ships),
  * shipping option, deposit or full payment for services, summary, then redirects to pay.
  * Configured Stripe-hosted shipping moves address/delivery choice to Stripe for full payments.
+ * Eligible full-payment carts can enter provider-managed promo codes on Stripe.
  * Deposits keep merchant shipping. The order is created by the webhook, never by this page.
  * Attributes: `success-url` (default config.successUrl or /gracias), `cancel-url`,
  * `country` (default MX), `consent` (text of a required checkbox, e.g. "Confirmo que soy
@@ -29,6 +30,7 @@ export class SellbaseCheckout extends SellbaseElement {
   private consent = false;
   private requiredConsent: string | null = null;
   private shippingMode: 'merchant' | 'stripe_hosted' = 'merchant';
+  private discountMode: 'merchant' | 'stripe_hosted' = 'merchant';
   private storeCurrency: string | null = null;
   private storeLoading = true;
   private sending = false;
@@ -54,6 +56,7 @@ export class SellbaseCheckout extends SellbaseElement {
         .then((info) => {
           this.requiredConsent = info.checkout.required_consent;
           this.shippingMode = info.checkout.shipping_mode ?? 'merchant';
+          this.discountMode = info.checkout.discount_mode ?? 'merchant';
           this.storeCurrency = info.currency;
         })
         .catch(() => undefined),
@@ -76,6 +79,18 @@ export class SellbaseCheckout extends SellbaseElement {
       state.cart?.currency === this.storeCurrency &&
       this.payMode === 'full'
     );
+  }
+
+  private stripeDiscountsAvailable() {
+    return (
+      this.discountMode === 'stripe_hosted' &&
+      state.cart?.discount_mode === 'stripe_hosted' &&
+      state.cart.currency === this.storeCurrency
+    );
+  }
+
+  private hostedDiscounts() {
+    return this.stripeDiscountsAvailable() && this.payMode === 'full';
   }
 
   private consentText() {
@@ -139,6 +154,7 @@ export class SellbaseCheckout extends SellbaseElement {
     if (!state.token || !state.cart) return;
     const c = state.cart;
     const hostedShipping = this.hostedShipping();
+    const hostedDiscounts = this.hostedDiscounts();
     const merchantShipping = c.requires_shipping && !hostedShipping;
     const rate = this.rates.find((r) => r.id === this.rateId);
     const needsAddress = merchantShipping && (rate?.requires_address ?? true);
@@ -162,6 +178,7 @@ export class SellbaseCheckout extends SellbaseElement {
         cart_token: state.token,
         email: this.email,
         ...(hostedShipping ? { shipping_mode: 'stripe_hosted' } : {}),
+        ...(hostedDiscounts ? { discount_mode: 'stripe_hosted' } : {}),
         ...(merchantShipping && this.rateId ? { shipping_rate_id: this.rateId } : {}),
         ...(needsAddress ? { shipping_address: { ...this.address } } : {}),
         ...(this.payMode === 'deposit' ? { pay_mode: 'deposit' } : {}),
@@ -185,6 +202,8 @@ export class SellbaseCheckout extends SellbaseElement {
     if (!c || c.items.length === 0) return `<p>${esc(s.emptyCart)}</p>`;
     const f = (n: number) => money(n, c.currency);
     const hostedShipping = this.hostedShipping();
+    const hostedDiscounts = this.hostedDiscounts();
+    const hostedPricing = hostedShipping || hostedDiscounts;
     const merchantShipping = c.requires_shipping && !hostedShipping;
     const rate = this.rates.find((r) => r.id === this.rateId);
     const needsAddress = merchantShipping && (rate?.requires_address ?? true);
@@ -227,6 +246,12 @@ export class SellbaseCheckout extends SellbaseElement {
               </fieldset>`
               : ''
         }
+        ${hostedDiscounts ? `<p class="small">${esc(s.stripeDiscounts)}</p>` : ''}
+        ${
+          deposit !== null && this.stripeDiscountsAvailable()
+            ? `<p class="muted small">${esc(s.stripeDiscountDeposit)}</p>`
+            : ''
+        }
         ${
           deposit !== null && deposit < c.totals.total_amount
             ? `<fieldset><legend>${esc(s.pay)}</legend>
@@ -242,11 +267,16 @@ export class SellbaseCheckout extends SellbaseElement {
           <div class="row"><dt>${esc(s.subtotal)}</dt><dd>${esc(f(c.totals.subtotal_amount))}</dd></div>
           ${c.totals.discount_amount > 0 ? `<div class="row success"><dt>${esc(s.discount)}</dt><dd>−${esc(f(c.totals.discount_amount))}</dd></div>` : ''}
           ${c.requires_shipping ? `<div class="row"><dt>${esc(s.shipping)}</dt><dd>${esc(hostedShipping ? s.shippingOnStripe : rate ? (shipping ? f(shipping) : s.free) : '—')}</dd></div>` : ''}
-          <div class="row strong"><dt>${esc(hostedShipping ? s.provisionalTotal : s.total)}</dt><dd data-total>${esc(f(c.totals.total_amount + shipping))}</dd></div>
+          <div class="row strong"><dt>${esc(hostedPricing ? s.provisionalTotal : s.total)}</dt><dd data-total>${esc(f(c.totals.total_amount + shipping))}</dd></div>
         </dl></div>
-        ${hostedShipping ? `<p class="muted small">${esc(s.stripeTotal)}</p>` : ''}
+        ${
+          hostedDiscounts && c.totals.tax_amount > 0
+            ? `<p class="muted small">${esc(c.totals.tax_mode === 'inclusive' ? s.estimatedTaxIncluded(f(c.totals.tax_amount)) : `${s.estimatedTaxes}: ${f(c.totals.tax_amount)}`)}</p>`
+            : ''
+        }
+        ${hostedPricing ? `<p class="muted small">${esc(s.stripeTotal)}</p>` : ''}
         ${consentText ? `<label class="option small" style="margin-top:1em"><input type="checkbox" name="consent" required ${this.consent ? 'checked' : ''}> ${esc(consentText)}</label>` : ''}
-        <button class="btn" part="button" type="submit" ${disabled ? 'disabled' : ''}>${esc(this.sending ? s.redirecting : hostedShipping ? s.continueToStripe : s.pay)}</button>
+        <button class="btn" part="button" type="submit" ${disabled ? 'disabled' : ''}>${esc(this.sending ? s.redirecting : hostedPricing ? s.continueToStripe : s.pay)}</button>
         <p class="muted small">${esc(s.secure)}</p>
         ${this.error ? `<p class="danger small" role="alert">${esc(this.error)}</p>` : ''}
       </aside>

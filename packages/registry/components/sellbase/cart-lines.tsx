@@ -117,6 +117,7 @@ export function CartLines({
 export function CartTotals() {
   const cart = useCart();
   const totals = cart.cart?.totals;
+  const hostedDiscounts = cart.cart?.discount_mode === 'stripe_hosted';
   if (!totals) return null;
   return (
     <div className="flex flex-col gap-1 text-sm" aria-live="polite">
@@ -133,18 +134,25 @@ export function CartTotals() {
         )}
         {totals.tax_mode === 'exclusive' && totals.tax_amount > 0 && (
           <div className="flex justify-between">
-            <dt>Impuestos</dt>
+            <dt>{hostedDiscounts ? 'Impuestos estimados' : 'Impuestos'}</dt>
             <dd>{cart.format(totals.tax_amount)}</dd>
           </div>
         )}
         <div className="flex justify-between text-base font-semibold">
-          <dt>Total</dt>
+          <dt>{hostedDiscounts ? 'Importe provisional' : 'Total'}</dt>
           <dd>{cart.format(totals.total_amount)}</dd>
         </div>
       </dl>
       {totals.tax_mode === 'inclusive' && totals.tax_amount > 0 && (
         <p className="text-xs text-[var(--sb-muted)]">
-          Incluye {cart.format(totals.tax_amount)} de impuestos.
+          {hostedDiscounts
+            ? `Impuestos incluidos estimados: ${cart.format(totals.tax_amount)}.`
+            : `Incluye ${cart.format(totals.tax_amount)} de impuestos.`}
+        </p>
+      )}
+      {hostedDiscounts && (
+        <p className="text-xs text-[var(--sb-muted)]">
+          Revisa el total final en Stripe antes de confirmar el pago.
         </p>
       )}
       {cart.cart?.requires_shipping && (
