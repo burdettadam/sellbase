@@ -8,15 +8,15 @@ Use Stripe's payment receipts for proof of payment while keeping Sellbase respon
 
 Source audit: `3cc684de499e69602082b481d9f52cb7178f0335`, reviewed on 2026-12-01.
 
-| Finding | Evidence | Status |
-| --- | --- | --- |
-| Checkout already supplies a receipt recipient | `packages/adapters/src/payments/stripe.ts` sets `payment_intent_data.receipt_email` | Verified in source |
-| There is no separate successful-payment email in the jobs handler | `handle()` in `packages/api/src/jobs.ts` has no `payment.succeeded` case | Verified in source; not a new runtime test |
-| The confirmation carries Sellbase-owned purchase information | Order number, snapshot line items and quantities, shipping message, and optional downloads/bookings in `packages/emails/src/order-confirmation.tsx` | Verified in source |
-| A balance payment only repeats the confirmation when it unlocks downloads | The `order.paid` branch checks `balance` and newly generated links | Verified in source |
-| The existing mixed deposit/balance test expects a second message containing the newly unlocked digital link | `packages/api/test/deposits.test.ts`, “creates a balance link and records the balance once” | Existing test inspected; not rerun by this documentation change |
-| Stripe TEST payments do not send automatic receipt emails | [Stripe receipts documentation](https://docs.stripe.com/receipts) | Verified provider behavior in documentation |
-| Actual Stripe receipt content and delivery for this shop | No receipt was sent or inspected in this audit | Unverified |
+| Finding                                                                                                     | Evidence                                                                                                                                            | Status                                                          |
+| ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Checkout already supplies a receipt recipient                                                               | `packages/adapters/src/payments/stripe.ts` sets `payment_intent_data.receipt_email`                                                                 | Verified in source                                              |
+| There is no separate successful-payment email in the jobs handler                                           | `handle()` in `packages/api/src/jobs.ts` has no `payment.succeeded` case                                                                            | Verified in source; not a new runtime test                      |
+| The confirmation carries Sellbase-owned purchase information                                                | Order number, snapshot line items and quantities, shipping message, and optional downloads/bookings in `packages/emails/src/order-confirmation.tsx` | Verified in source                                              |
+| A balance payment only repeats the confirmation when it unlocks downloads                                   | The `order.paid` branch checks `balance` and newly generated links                                                                                  | Verified in source                                              |
+| The existing mixed deposit/balance test expects a second message containing the newly unlocked digital link | `packages/api/test/deposits.test.ts`, “creates a balance link and records the balance once”                                                         | Existing test inspected; not rerun by this documentation change |
+| Stripe TEST payments do not send automatic receipt emails                                                   | [Stripe receipts documentation](https://docs.stripe.com/receipts)                                                                                   | Verified provider behavior in documentation                     |
+| Actual Stripe receipt content and delivery for this shop                                                    | No receipt was sent or inspected in this audit                                                                                                      | Unverified                                                      |
 
 ## Implementation decision
 

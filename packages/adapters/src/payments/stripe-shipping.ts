@@ -1,24 +1,43 @@
-import { address, sellbaseError, type CreateCheckoutInput, type ProviderEvent } from '@sellbase/core';
+import {
+  address,
+  sellbaseError,
+  type CreateCheckoutInput,
+  type ProviderEvent,
+} from '@sellbase/core';
 import type Stripe from 'stripe';
 import { z } from 'zod';
 
 const money = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const binding = z.string().min(1).max(500).refine((value) => value.trim() === value);
+const binding = z
+  .string()
+  .min(1)
+  .max(500)
+  .refine((value) => value.trim() === value);
 const rateId = z.string().regex(/^shr_[A-Za-z0-9_]+$/);
-const hostedConfig = z.object({
-  allowed_countries: z.array(z.string().regex(/^[A-Z]{2}$/)).min(1).max(250),
-  options: z.array(z.object({
-    id: binding,
-    label: z.string().trim().min(1).max(100),
-    amount: money,
-  })).min(1).max(5),
-}).refine(
-  (value) => new Set(value.options.map((option) => option.id)).size === value.options.length,
-  { message: 'Shipping option IDs must be unique.' },
-).refine(
-  (value) => new Set(value.allowed_countries).size === value.allowed_countries.length,
-  { message: 'Shipping countries must be unique.' },
-);
+const hostedConfig = z
+  .object({
+    allowed_countries: z
+      .array(z.string().regex(/^[A-Z]{2}$/))
+      .min(1)
+      .max(250),
+    options: z
+      .array(
+        z.object({
+          id: binding,
+          label: z.string().trim().min(1).max(100),
+          amount: money,
+        }),
+      )
+      .min(1)
+      .max(5),
+  })
+  .refine(
+    (value) => new Set(value.options.map((option) => option.id)).size === value.options.length,
+    { message: 'Shipping option IDs must be unique.' },
+  )
+  .refine((value) => new Set(value.allowed_countries).size === value.allowed_countries.length, {
+    message: 'Shipping countries must be unique.',
+  });
 
 function parseShipping<T>(schema: z.ZodType<T>, value: unknown, context: string): T {
   const parsed = schema.safeParse(value);
@@ -34,11 +53,14 @@ function parseShipping<T>(schema: z.ZodType<T>, value: unknown, context: string)
 }
 
 /** All option amounts already contain Sellbase's shipping tax/discount adjustments. */
-export function stripeHostedShippingParams(input: CreateCheckoutInput): Pick<
-  Stripe.Checkout.SessionCreateParams,
-  'shipping_address_collection' | 'shipping_options'
-> {
-  if (!input.checkout_session_id || input.order_id !== undefined || input.live_check_id !== undefined) {
+export function stripeHostedShippingParams(
+  input: CreateCheckoutInput,
+): Pick<Stripe.Checkout.SessionCreateParams, 'shipping_address_collection' | 'shipping_options'> {
+  if (
+    !input.checkout_session_id ||
+    input.order_id !== undefined ||
+    input.live_check_id !== undefined
+  ) {
     throw sellbaseError(
       'VALIDATION_ERROR',
       'Stripe hosted shipping requires a cart checkout session.',
@@ -85,36 +107,39 @@ const shippingDetails = z.object({
   }),
 });
 
-const paidShipping = z.object({
-  object: z.object({
-    amount_subtotal: money,
-    client_reference_id: binding,
-    metadata: z.object({
-      sellbase_shipping_mode: z.literal('stripe_hosted'),
-      sellbase_store_id: binding,
-      sellbase_checkout_session_id: binding,
-    }),
-    shipping_cost: z.object({
+const paidShipping = z
+  .object({
+    object: z.object({
       amount_subtotal: money,
-      amount_total: money,
-      amount_tax: z.literal(0),
-      shipping_rate: z.union([rateId, z.object({ id: rateId })]),
+      client_reference_id: binding,
+      metadata: z.object({
+        sellbase_shipping_mode: z.literal('stripe_hosted'),
+        sellbase_store_id: binding,
+        sellbase_checkout_session_id: binding,
+      }),
+      shipping_cost: z.object({
+        amount_subtotal: money,
+        amount_total: money,
+        amount_tax: z.literal(0),
+        shipping_rate: z.union([rateId, z.object({ id: rateId })]),
+      }),
+      // These are whole-session adjustments. All tax and discounts are precomputed
+      // into Sellbase's submitted line/rate amounts, so Stripe must add neither.
+      total_details: z.object({
+        amount_shipping: money,
+        amount_tax: z.literal(0),
+        amount_discount: z.literal(0),
+      }),
+      shipping_details: shippingDetails,
     }),
-    // These are whole-session adjustments. All tax and discounts are precomputed
-    // into Sellbase's submitted line/rate amounts, so Stripe must add neither.
-    total_details: z.object({
-      amount_shipping: money,
-      amount_tax: z.literal(0),
-      amount_discount: z.literal(0),
-    }),
-    shipping_details: shippingDetails,
-  }),
-}).refine(
-  ({ object }) => object.shipping_cost.amount_subtotal === object.shipping_cost.amount_total &&
-    object.total_details.amount_shipping === object.shipping_cost.amount_total &&
-    object.client_reference_id === object.metadata.sellbase_checkout_session_id,
-  { message: 'Stripe shipping totals and checkout references must match.' },
-);
+  })
+  .refine(
+    ({ object }) =>
+      object.shipping_cost.amount_subtotal === object.shipping_cost.amount_total &&
+      object.total_details.amount_shipping === object.shipping_cost.amount_total &&
+      object.client_reference_id === object.metadata.sellbase_checkout_session_id,
+    { message: 'Stripe shipping totals and checkout references must match.' },
+  );
 
 /** Only call for an opted-in paid event; manual and expired events retain their old path. */
 export function stripeCheckoutShipping(event: ProviderEvent) {
@@ -123,9 +148,10 @@ export function stripeCheckoutShipping(event: ProviderEvent) {
   return {
     store_id: object.metadata.sellbase_store_id,
     checkout_session_id: object.metadata.sellbase_checkout_session_id,
-    provider_rate_id: typeof object.shipping_cost.shipping_rate === 'string'
-      ? object.shipping_cost.shipping_rate
-      : object.shipping_cost.shipping_rate.id,
+    provider_rate_id:
+      typeof object.shipping_cost.shipping_rate === 'string'
+        ? object.shipping_cost.shipping_rate
+        : object.shipping_cost.shipping_rate.id,
     amount: object.shipping_cost.amount_total,
     // Merchandise lines plus any synthetic fixed tax line; shipping is separate.
     line_amount: object.amount_subtotal,
@@ -135,10 +161,12 @@ export function stripeCheckoutShipping(event: ProviderEvent) {
       first_name: shipping.name,
       line1: shipping.address.line1,
       ...(shipping.address.line2 !== null && shipping.address.line2 !== undefined
-        ? { line2: shipping.address.line2 } : {}),
+        ? { line2: shipping.address.line2 }
+        : {}),
       city: shipping.address.city,
       ...(shipping.address.state !== null && shipping.address.state !== undefined
-        ? { state: shipping.address.state } : {}),
+        ? { state: shipping.address.state }
+        : {}),
       postal_code: shipping.address.postal_code,
       country: shipping.address.country,
     }),

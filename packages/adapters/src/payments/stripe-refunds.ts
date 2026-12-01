@@ -58,8 +58,7 @@ export function stripeRefund(input: unknown): ProviderRefund {
   const binding = bindingSchema.safeParse({
     refund_id: meta.sellbase_refund_id,
     store_id: meta.sellbase_store_id,
-    payment_store_id:
-      typeof payment === 'string' ? undefined : payment.metadata?.sellbase_store_id,
+    payment_store_id: typeof payment === 'string' ? undefined : payment.metadata?.sellbase_store_id,
     notify_customer: meta.sellbase_notify_customer,
   });
   if (!binding.success) throw invalidRefund();
@@ -76,9 +75,7 @@ export function stripeRefund(input: unknown): ProviderRefund {
           : 'pending',
     ...(binding.data.refund_id ? { refund_id: binding.data.refund_id } : {}),
     ...(binding.data.store_id ? { store_id: binding.data.store_id } : {}),
-    ...(binding.data.payment_store_id
-      ? { payment_store_id: binding.data.payment_store_id }
-      : {}),
+    ...(binding.data.payment_store_id ? { payment_store_id: binding.data.payment_store_id } : {}),
     ...(typeof payment !== 'string' && payment.metadata?.sellbase_payment_kind === 'live_check'
       ? { payment_kind: 'live_check' as const }
       : {}),

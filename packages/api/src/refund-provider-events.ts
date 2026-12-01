@@ -293,17 +293,13 @@ export async function recordProviderRefund(
   }
   if (
     refunds.some(
-      (row) =>
-        row.id !== refund?.id &&
-        row.status === 'pending' &&
-        row.provider_refund_id === null,
+      (row) => row.id !== refund?.id && row.status === 'pending' && row.provider_refund_id === null,
     )
   ) {
     throw invalid('This payment has an unbound refund with an uncertain provider outcome.');
   }
   const otherReserved = refunds.reduce(
-    (sum, row) =>
-      row.id !== refund?.id && row.status !== 'failed' ? sum + row.amount : sum,
+    (sum, row) => (row.id !== refund?.id && row.status !== 'failed' ? sum + row.amount : sum),
     0,
   );
   const reserved = otherReserved + (current.status === 'failed' ? 0 : current.amount);

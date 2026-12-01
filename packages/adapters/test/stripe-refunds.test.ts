@@ -1,10 +1,7 @@
 import type { ProviderEvent } from '@sellbase/core';
 import Stripe from 'stripe';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  mapStripeRefundEvent,
-  stripeRefund,
-} from '../src/payments/stripe-refunds.js';
+import { mapStripeRefundEvent, stripeRefund } from '../src/payments/stripe-refunds.js';
 import { stripePayments } from '../src/payments/stripe.js';
 
 const storeId = '11111111-1111-4111-8111-111111111111';

@@ -375,9 +375,7 @@ describe('Stripe-hosted shipping checkout', () => {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const choosePayment = (root: ShadowRoot, value: 'full' | 'deposit') => {
-    const input = root.querySelector(
-      `[name="pay_mode"][value="${value}"]`,
-    ) as HTMLInputElement;
+    const input = root.querySelector(`[name="pay_mode"][value="${value}"]`) as HTMLInputElement;
     input.checked = true;
     input.dispatchEvent(new Event('change', { bubbles: true }));
   };

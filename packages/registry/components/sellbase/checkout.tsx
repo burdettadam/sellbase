@@ -10,13 +10,7 @@
  * address + shipping option for merchant shipping). Services with a deposit offer
  * "pay deposit / pay total" (pay_mode); deposits keep the merchant shipping flow.
  */
-import {
-  useCart,
-  useCheckout,
-  useSellbase,
-  useShippingRates,
-  type Address,
-} from '@sellbase/react';
+import { useCart, useCheckout, useSellbase, useShippingRates, type Address } from '@sellbase/react';
 import { useEffect, useState, type FormEvent } from 'react';
 
 const input = 'w-full rounded-md border border-[var(--sb-border)] bg-[var(--sb-bg)] px-3 py-2';

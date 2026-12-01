@@ -15,17 +15,17 @@ Stripe's current documentation distinguishes receipt creation, receipt email and
 
 Stripe owns the provider's payment/refund receipts. Sellbase retains messages concerning its order and fulfillment state. Preserve the current runtime behavior; do not introduce a general “Stripe receipts enabled” switch that silently removes order confirmations.
 
-| Message or function | Responsibility |
-| --- | --- |
-| Provider proof of successful payment and provider receipt | Stripe |
-| Separate Sellbase `payment.succeeded` email | None currently; do not add a duplicate |
-| Initial order confirmation and order reference | Sellbase |
-| Deposit confirmation and booking details | Sellbase |
-| Balance payment with no new digital delivery | No repeat Sellbase confirmation under the current jobs rule |
-| Balance payment unlocking downloads | Sellbase, including the new grant links |
-| Shipping/tracking, cancellations and booking changes/reminders | Sellbase |
-| Order-linked refund update | Retain Sellbase until refund reconciliation and notification equivalence are verified |
-| Inventory, entitlements, production promises and order state | Sellbase; a receipt does not perform these operations |
+| Message or function                                            | Responsibility                                                                        |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Provider proof of successful payment and provider receipt      | Stripe                                                                                |
+| Separate Sellbase `payment.succeeded` email                    | None currently; do not add a duplicate                                                |
+| Initial order confirmation and order reference                 | Sellbase                                                                              |
+| Deposit confirmation and booking details                       | Sellbase                                                                              |
+| Balance payment with no new digital delivery                   | No repeat Sellbase confirmation under the current jobs rule                           |
+| Balance payment unlocking downloads                            | Sellbase, including the new grant links                                               |
+| Shipping/tracking, cancellations and booking changes/reminders | Sellbase                                                                              |
+| Order-linked refund update                                     | Retain Sellbase until refund reconciliation and notification equivalence are verified |
+| Inventory, entitlements, production promises and order state   | Sellbase; a receipt does not perform these operations                                 |
 
 A future suppression mechanism must be opt-in and scoped to a demonstrated payment-only message. It must preserve useful order references, delivery instructions, grant links, booking data and attachments. It must never use the presence of `receipt_email`, a successful payment webhook, or a TEST receipt as proof that an automatic live email reached the recipient.
 

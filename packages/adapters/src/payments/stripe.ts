@@ -240,9 +240,8 @@ export function stripePayments(options: {
               sellbase_checkout_session_id: input.checkout_session_id ?? '',
               sellbase_store_id: input.store_id,
             };
-      const hostedShipping = input.hosted_shipping === undefined
-        ? undefined
-        : stripeHostedShippingParams(input);
+      const hostedShipping =
+        input.hosted_shipping === undefined ? undefined : stripeHostedShippingParams(input);
       if (hostedShipping) metadata.sellbase_shipping_mode = 'stripe_hosted';
       const reference = input.live_check_id ?? input.order_id ?? input.checkout_session_id;
       const params: Stripe2024CheckoutParams = {
@@ -255,22 +254,23 @@ export function stripePayments(options: {
         locale: input.locale?.startsWith('es') ? 'es' : 'auto',
         payment_method_types: ['card'],
         line_items: checkoutLineItems(input),
-        ...(hostedShipping ?? (input.shipping_amount > 0
-          ? {
-              shipping_options: [
-                {
-                  shipping_rate_data: {
-                    type: 'fixed_amount',
-                    display_name: 'Envío',
-                    fixed_amount: {
-                      amount: input.shipping_amount,
-                      currency: input.currency.toLowerCase(),
+        ...(hostedShipping ??
+          (input.shipping_amount > 0
+            ? {
+                shipping_options: [
+                  {
+                    shipping_rate_data: {
+                      type: 'fixed_amount',
+                      display_name: 'Envío',
+                      fixed_amount: {
+                        amount: input.shipping_amount,
+                        currency: input.currency.toLowerCase(),
+                      },
                     },
                   },
-                },
-              ],
-            }
-          : {})),
+                ],
+              }
+            : {})),
         metadata,
         payment_intent_data: { metadata, ...(input.email ? { receipt_email: input.email } : {}) },
       };

@@ -206,7 +206,7 @@ export class SellbaseCheckout extends SellbaseElement {
           hostedShipping
             ? `<fieldset><legend>${esc(s.shipping)}</legend><p class="small">${esc(s.stripeShipping)}</p></fieldset>`
             : merchantShipping
-            ? `<fieldset><legend>${esc(s.shipping)}</legend>
+              ? `<fieldset><legend>${esc(s.shipping)}</legend>
                 ${
                   this.rates.length
                     ? `<div role="radiogroup" aria-label="${esc(s.shippingOptions)}" class="stack">${this.rates
@@ -225,7 +225,7 @@ export class SellbaseCheckout extends SellbaseElement {
                     : ''
                 }
               </fieldset>`
-            : ''
+              : ''
         }
         ${
           deposit !== null && deposit < c.totals.total_amount

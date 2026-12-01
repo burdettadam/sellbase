@@ -51,16 +51,19 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
       // A committed receipt needs no additional provider I/O. Keep the transactional
       // insert below for concurrent first deliveries. Live-check duplicates still
       // revisit their separate durable recovery claim.
-      if (normalized?.type === 'refund.updated' ||
-        (normalized?.type === 'checkout.paid' && normalized.shipping)) {
+      if (
+        normalized?.type === 'refund.updated' ||
+        (normalized?.type === 'checkout.paid' && normalized.shipping)
+      ) {
         const seen = await deps.sql`
           select event_id from sellbase.processed_webhooks
            where provider = ${provider} and event_id = ${event.id}`;
         if (seen.length > 0) return c.json({ received: true, outcome: 'duplicate' });
       }
-      const shippingRate = normalized?.type === 'checkout.paid'
-        ? await prepareHostedShipping(deps, storeId, adapter, normalized)
-        : null;
+      const shippingRate =
+        normalized?.type === 'checkout.paid'
+          ? await prepareHostedShipping(deps, storeId, adapter, normalized)
+          : null;
       const refund =
         normalized?.type === 'refund.updated'
           ? await prepareProviderRefund(deps, storeId, provider, adapter, normalized)
@@ -77,9 +80,10 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
              set config = config || ${tx.json({ last_webhook_at: deps.now().toISOString(), ...(event.livemode !== undefined ? { last_webhook_livemode: event.livemode } : {}) } as never)}
            where store_id = ${storeId} and provider = ${provider}`;
         if (!normalized) return 'ignored';
-        const selectedShipping = normalized.type === 'checkout.paid'
-          ? await reconcileHostedShipping(tx, storeId, provider, normalized, shippingRate)
-          : null;
+        const selectedShipping =
+          normalized.type === 'checkout.paid'
+            ? await reconcileHostedShipping(tx, storeId, provider, normalized, shippingRate)
+            : null;
         if ('checkout_session_id' in normalized) {
           await recordCheckoutProviderState(tx, {
             storeId,
@@ -166,4 +170,3 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
 
   return app;
 }
-

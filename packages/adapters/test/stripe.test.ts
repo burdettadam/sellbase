@@ -1,10 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import Stripe from 'stripe';
-import {
-  checkoutLineItems,
-  stripePayments,
-  verifyStripeSignature,
-} from '../src/index.js';
+import { checkoutLineItems, stripePayments, verifyStripeSignature } from '../src/index.js';
 
 async function sign(payload: string, secret: string, t: number) {
   return Stripe.webhooks.generateTestHeaderStringAsync({

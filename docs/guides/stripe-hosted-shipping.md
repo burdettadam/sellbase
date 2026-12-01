@@ -6,7 +6,7 @@ This optional mode lets Stripe Checkout collect the recipient address and offer 
 
 Use the authenticated store settings API/MCP with settings:write. These amounts are synthetic examples in the store currency's minor units, not recommended merchant prices:
 
-~~~json
+```json
 {
   "settings": {
     "checkout": {
@@ -14,14 +14,14 @@ Use the authenticated store settings API/MCP with settings:write. These amounts 
         "currency": "USD",
         "allowed_countries": ["US"],
         "options": [
-          {"id": "standard", "label": "Standard delivery", "amount": 500},
-          {"id": "free", "label": "Free delivery", "amount": 0}
+          { "id": "standard", "label": "Standard delivery", "amount": 500 },
+          { "id": "free", "label": "Free delivery", "amount": 0 }
         ]
       }
     }
   }
 }
-~~~
+```
 
 The initial opt-in accepts US delivery only. The existing order address schema requires a city and postal code; broader destinations require country-aware validation and separate hosted acceptance before being added. Each choice is bound to the configured currency. Carts using another currency retain merchant shipping. Use merchant shipping for destination-dependent prices, pickup without an address, or carrier quotes.
 

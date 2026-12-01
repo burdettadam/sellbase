@@ -1,4 +1,10 @@
-import { calculateTotals, planCheckout, planHostedShipping, routes, sellbaseError } from '@sellbase/core';
+import {
+  calculateTotals,
+  planCheckout,
+  planHostedShipping,
+  routes,
+  sellbaseError,
+} from '@sellbase/core';
 import type { Hono } from 'hono';
 import { randomToken, sha256Hex } from '../auth.js';
 import type { Deps } from '../deps.js';
@@ -275,9 +281,13 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
         'Enable fixed hosted shipping settings and use full payment, or use merchant shipping.',
       );
     }
-    const hosted = hostedRequested && hostedSettings
-      ? planHostedShipping({ currency: cart.currency, lines, discounts, tax: store.tax }, hostedSettings)
-      : null;
+    const hosted =
+      hostedRequested && hostedSettings
+        ? planHostedShipping(
+            { currency: cart.currency, lines, discounts, tax: store.tax },
+            hostedSettings,
+          )
+        : null;
     let shippingAmount = 0;
     let shippingSelection: Record<string, unknown> | null = hosted?.context ?? null;
     if (needsShipping && !hosted) {
@@ -318,13 +328,15 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
       shippingSelection = rate as unknown as Record<string, unknown>;
     }
 
-    const plan = hosted?.plan ?? planCheckout({
-      currency: cart.currency,
-      lines,
-      discounts,
-      shipping_amount: shippingAmount,
-      tax: store.tax,
-    });
+    const plan =
+      hosted?.plan ??
+      planCheckout({
+        currency: cart.currency,
+        lines,
+        discounts,
+        shipping_amount: shippingAmount,
+        tax: store.tax,
+      });
     const unavailable = lines.find((l) => !l.tracked_available);
     if (unavailable) {
       throw sellbaseError(
@@ -475,9 +487,12 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
       contact_email: store.contact_email,
       checkout: {
         required_consent: requiredConsentOf(store.settings),
-        ...(hosted && hosted.currency === store.default_currency &&
-          payments?.id === 'stripe' && payments.retrieveShippingRate
-          ? { shipping_mode: 'stripe_hosted' as const } : {}),
+        ...(hosted &&
+        hosted.currency === store.default_currency &&
+        payments?.id === 'stripe' &&
+        payments.retrieveShippingRate
+          ? { shipping_mode: 'stripe_hosted' as const }
+          : {}),
       },
     };
   });
@@ -553,4 +568,3 @@ export function requiredConsentOf(settings: unknown): string | null {
     ?.required_consent;
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
-

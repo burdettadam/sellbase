@@ -28,7 +28,9 @@ async function fixture() {
     currency: 'MXN',
     status: 'succeeded',
   };
-  const retrieve = vi.fn<(id: string) => Promise<ProviderRefund>>(async () => structuredClone(current));
+  const retrieve = vi.fn<(id: string) => Promise<ProviderRefund>>(async () =>
+    structuredClone(current),
+  );
   store.payments.adapter.retrieveRefund = retrieve;
   const event = (overrides: Partial<ProviderRefund> = {}, id = `evt_${crypto.randomUUID()}`) => ({
     id,
@@ -62,7 +64,18 @@ async function fixture() {
       headers: { 'idempotency-key': key },
       body: { amount, reason: 'Customer return', confirm: true, notify_customer: false },
     });
-  return { store, token, orderId: order.id, paymentId: payment.id, current, retrieve, event, send, state, refund };
+  return {
+    store,
+    token,
+    orderId: order.id,
+    paymentId: payment.id,
+    current,
+    retrieve,
+    event,
+    send,
+    state,
+    refund,
+  };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -92,7 +105,11 @@ describe('provider refund reconciliation', () => {
     f.current.amount = 7500;
     expect((await f.send()).status).toBe(200);
     state = await f.state();
-    expect(state.ledger).toMatchObject({ amount_refunded: 10000, payment_status: 'refunded', status: 'open' });
+    expect(state.ledger).toMatchObject({
+      amount_refunded: 10000,
+      payment_status: 'refunded',
+      status: 'open',
+    });
     expect(state.refunds).toHaveLength(2);
     expect(state.events).toHaveLength(2);
     expect(f.store.payments.refunds).toHaveLength(0);
@@ -126,7 +143,8 @@ describe('provider refund reconciliation', () => {
     Object.assign(f.current, change);
     const id = `evt_${crypto.randomUUID()}`;
     expect((await f.send({}, id)).status).toBe(400);
-    const [receipt] = await sql`select event_id from sellbase.processed_webhooks where provider = 'stripe' and event_id = ${id}`;
+    const [receipt] =
+      await sql`select event_id from sellbase.processed_webhooks where provider = 'stripe' and event_id = ${id}`;
     expect(receipt).toBeUndefined();
     expect((await f.state()).ledger?.amount_refunded).toBe(0);
     expect((await f.state()).refunds).toHaveLength(0);
@@ -160,7 +178,7 @@ describe('provider refund reconciliation', () => {
     const id = `evt_${crypto.randomUUID()}`;
     expect((await f.send({}, id)).status).toBe(500);
     delete f.current.payment_store_id;
-    expect((await f.send())).toMatchObject({ status: 200, body: { outcome: 'ignored' } });
+    expect(await f.send()).toMatchObject({ status: 200, body: { outcome: 'ignored' } });
     f.current.payment_store_id = f.store.storeId;
     await sql`
       insert into sellbase.payments
@@ -174,7 +192,7 @@ describe('provider refund reconciliation', () => {
     const f = await fixture();
     f.current.provider_payment_id = 'pi_live_check';
     f.current.payment_kind = 'live_check';
-    expect((await f.send())).toMatchObject({ status: 200, body: { outcome: 'ignored' } });
+    expect(await f.send()).toMatchObject({ status: 200, body: { outcome: 'ignored' } });
     expect((await f.state()).refunds).toHaveLength(0);
   });
 
@@ -183,25 +201,31 @@ describe('provider refund reconciliation', () => {
     f.current.status = 'pending';
     expect((await f.send()).status).toBe(200);
     const old = await prepareProviderRefund(
-      f.store.deps, f.store.storeId, 'stripe', f.store.payments.adapter, f.event().data,
+      f.store.deps,
+      f.store.storeId,
+      'stripe',
+      f.store.payments.adapter,
+      f.event().data,
     );
     if (!old) throw new Error('Missing prepared refund');
     f.current.status = 'succeeded';
     expect((await f.send()).status).toBe(200);
-    await expect(sql.begin((tx) =>
-      recordProviderRefund(tx, f.store.storeId, 'stripe', old, 'evt_stale'),
-    )).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(
+      sql.begin((tx) => recordProviderRefund(tx, f.store.storeId, 'stripe', old, 'evt_stale')),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect((await f.state()).ledger?.amount_refunded).toBe(2500);
   });
 
   it('reconciles a lost create response through its explicit claim and replays the original request', async () => {
     const f = await fixture();
-    const provider = vi.spyOn(f.store.payments.adapter, 'refund').mockImplementationOnce(async (input) => {
-      if (input.refund_id) f.current.refund_id = input.refund_id;
-      if (input.store_id) f.current.store_id = input.store_id;
-      if (input.notify_customer !== undefined) f.current.notify_customer = input.notify_customer;
-      throw new Error('Response lost after Stripe accepted the refund');
-    });
+    const provider = vi
+      .spyOn(f.store.payments.adapter, 'refund')
+      .mockImplementationOnce(async (input) => {
+        if (input.refund_id) f.current.refund_id = input.refund_id;
+        if (input.store_id) f.current.store_id = input.store_id;
+        if (input.notify_customer !== undefined) f.current.notify_customer = input.notify_customer;
+        throw new Error('Response lost after Stripe accepted the refund');
+      });
     const key = crypto.randomUUID();
     expect((await f.refund(key)).status).toBe(500);
     expect((await f.state()).refunds[0]?.provider_refund_id).toBeNull();
@@ -209,7 +233,9 @@ describe('provider refund reconciliation', () => {
     expect((await f.refund(key)).status).toBe(200);
     expect(provider).toHaveBeenCalledTimes(1);
     expect((await f.state()).refunds).toHaveLength(1);
-    expect((await f.state()).events.filter((event) => event.type === 'refund.created')).toHaveLength(1);
+    expect(
+      (await f.state()).events.filter((event) => event.type === 'refund.created'),
+    ).toHaveLength(1);
   });
 
   it('does not guess which legacy unbound pending claim matches a Dashboard refund', async () => {
@@ -227,16 +253,23 @@ describe('provider refund reconciliation', () => {
     async (webhookStatus) => {
       const f = await fixture();
       let started!: () => void;
-      const began = new Promise<void>((resolve) => { started = resolve; });
-      let finish!: (result: RefundResult) => void;
-      const response = new Promise<RefundResult>((resolve) => { finish = resolve; });
-      const provider = vi.spyOn(f.store.payments.adapter, 'refund').mockImplementationOnce(async (input) => {
-        if (input.refund_id) f.current.refund_id = input.refund_id;
-        if (input.store_id) f.current.store_id = input.store_id;
-        if (input.notify_customer !== undefined) f.current.notify_customer = input.notify_customer;
-        started();
-        return response;
+      const began = new Promise<void>((resolve) => {
+        started = resolve;
       });
+      let finish!: (result: RefundResult) => void;
+      const response = new Promise<RefundResult>((resolve) => {
+        finish = resolve;
+      });
+      const provider = vi
+        .spyOn(f.store.payments.adapter, 'refund')
+        .mockImplementationOnce(async (input) => {
+          if (input.refund_id) f.current.refund_id = input.refund_id;
+          if (input.store_id) f.current.store_id = input.store_id;
+          if (input.notify_customer !== undefined)
+            f.current.notify_customer = input.notify_customer;
+          started();
+          return response;
+        });
       const request = f.refund();
       await began;
       try {
@@ -271,10 +304,7 @@ describe('provider refund reconciliation', () => {
       if (!value) throw new Error('Unknown refund');
       return value;
     });
-    const results = await Promise.all([
-      sendWebhook(f.store, first),
-      sendWebhook(f.store, second),
-    ]);
+    const results = await Promise.all([sendWebhook(f.store, first), sendWebhook(f.store, second)]);
     for (const [index, result] of results.entries()) {
       if (result.status === 500) {
         expect((await sendWebhook(f.store, index === 0 ? first : second)).status).toBe(200);

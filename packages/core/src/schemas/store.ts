@@ -1,5 +1,15 @@
 import { z } from 'zod';
-import { amount, bps, countryCode, currency, email, id, locale, slug, timestamp } from './common.js';
+import {
+  amount,
+  bps,
+  countryCode,
+  currency,
+  email,
+  id,
+  locale,
+  slug,
+  timestamp,
+} from './common.js';
 
 export const staffRole = z.enum(['owner', 'admin', 'staff']);
 export type StaffRole = z.infer<typeof staffRole>;
@@ -39,26 +49,47 @@ export const stripeHostedShippingSettings = z.object({
   currency,
   // Initial rollout: the existing order Address requires city and postal code.
   // Add countries only with country-aware address validation and hosted QA proof.
-  allowed_countries: z.array(z.literal('US')).min(1).max(1)
+  allowed_countries: z
+    .array(z.literal('US'))
+    .min(1)
+    .max(1)
     .refine((values) => new Set(values).size === values.length, 'Countries must be unique.'),
-  options: z.array(z.object({
-    id: z.string().min(1).max(80).regex(/^[a-zA-Z0-9_-]+$/),
-    label: z.string().trim().min(1).max(100),
-    amount,
-  })).min(1).max(5)
-    .refine((values) => new Set(values.map((value) => value.id)).size === values.length,
-      'Shipping option ids must be unique.'),
+  options: z
+    .array(
+      z.object({
+        id: z
+          .string()
+          .min(1)
+          .max(80)
+          .regex(/^[a-zA-Z0-9_-]+$/),
+        label: z.string().trim().min(1).max(100),
+        amount,
+      }),
+    )
+    .min(1)
+    .max(5)
+    .refine(
+      (values) => new Set(values.map((value) => value.id)).size === values.length,
+      'Shipping option ids must be unique.',
+    ),
 });
 export type StripeHostedShippingSettings = z.infer<typeof stripeHostedShippingSettings>;
 
-const checkoutSettings = z.object({
-  required_consent: z.string().min(3).max(300).nullable().optional().describe(
-    'A checkbox the buyer must accept to pay; its text is stored with the order.',
-  ),
-  stripe_hosted_shipping: stripeHostedShippingSettings.nullable().optional().describe(
-    'Opt-in Stripe address and fixed delivery selection. Omit or set null to disable.',
-  ),
-}).loose();
+const checkoutSettings = z
+  .object({
+    required_consent: z
+      .string()
+      .min(3)
+      .max(300)
+      .nullable()
+      .optional()
+      .describe('A checkbox the buyer must accept to pay; its text is stored with the order.'),
+    stripe_hosted_shipping: stripeHostedShippingSettings
+      .nullable()
+      .optional()
+      .describe('Opt-in Stripe address and fixed delivery selection. Omit or set null to disable.'),
+  })
+  .loose();
 
 export const storeSettings = z
   .object({
@@ -155,4 +186,3 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 export const webhookEvent = z.enum(WEBHOOK_EVENTS);
 export type WebhookEvent = z.infer<typeof webhookEvent>;
-
