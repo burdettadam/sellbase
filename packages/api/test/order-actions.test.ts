@@ -207,9 +207,15 @@ describe('fulfill', () => {
     });
     expect(partial.status, JSON.stringify(partial.body)).toBe(200);
     expect(partial.body.fulfillment_status).toBe('partially_fulfilled');
-    expect(
-      partial.body.fulfillments.find((f: { type: string }) => f.type === 'shipment').shipment,
-    ).toMatchObject({ carrier: 'Estafeta', tracking_number: 'EST1' });
+    const partialShipment = partial.body.fulfillments.find(
+      (f: { type: string }) => f.type === 'shipment',
+    );
+    expect(partialShipment).toBeDefined();
+    expect(partialShipment.shipment).toMatchObject({
+      carrier: 'Estafeta',
+      tracking_number: 'EST1',
+      tracking_url: 'https://track.test/EST1',
+    });
 
     const tooMany = await s.request('POST', `/orders/${id}/fulfillments`, {
       token,
@@ -221,10 +227,54 @@ describe('fulfill', () => {
     const rest = await s.request('POST', `/orders/${id}/fulfillments`, { token, body: {} });
     expect(rest.body).toMatchObject({ fulfillment_status: 'fulfilled', status: 'completed' });
 
+    const restShipment = rest.body.fulfillments.find(
+      (f: { id: string; type: string }) =>
+        f.type === 'shipment' && f.id !== partialShipment.id,
+    );
+    expect(restShipment).toBeDefined();
+    expect(restShipment.shipment).toMatchObject({
+      carrier: null,
+      tracking_number: null,
+      tracking_url: null,
+    });
+    const events = await sql<{ id: string; fulfillment_id: string }[]>`
+      select id, payload->>'fulfillment_id' as fulfillment_id
+        from sellbase.events
+       where store_id = ${s.storeId} and entity = 'order' and entity_id = ${id}
+         and type = 'fulfillment.shipped'`;
+    expect(events).toHaveLength(2);
+    const partialEvent = events.find((event) => event.fulfillment_id === partialShipment.id);
+    const restEvent = events.find((event) => event.fulfillment_id === restShipment.id);
+    expect(partialEvent).toBeDefined();
+    expect(restEvent).toBeDefined();
+
+    // Delivery has no FIFO contract. Process the second shipment's event first
+    // and require each notification to retain its own shipment's tracking data.
+    await sql`
+      update sellbase.events
+         set created_at = case when id = ${restEvent!.id}
+           then now() - interval '1 second' else now() end
+       where store_id = ${s.storeId} and id in (${partialEvent!.id}, ${restEvent!.id})`;
     await runJobs(s.deps, { storeId: s.storeId });
-    const shipped = s.emails.filter((m) => m.subject.includes('va en camino'));
+    const shipped = s.emails.filter((message) => message.subject.includes('va en camino'));
     expect(shipped).toHaveLength(2);
-    expect(shipped[0]?.html).toContain('https://track.test/EST1');
+    for (const event of events) {
+      const messages = shipped.filter(
+        (message) => message.idempotency_key === `order_shipped-${event.id}`,
+      );
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.to).toBe('buyer@test.dev');
+      expect(messages[0]?.subject).toContain(`#${detail.body.number}`);
+      if (event.fulfillment_id === partialShipment.id) {
+        expect(messages[0]?.html).toContain('https://track.test/EST1');
+        expect(messages[0]?.text).toContain('EST1');
+        expect(messages[0]?.text).toContain('Estafeta');
+      } else {
+        expect(messages[0]?.html).not.toContain('https://track.test/EST1');
+        expect(messages[0]?.text).not.toContain('EST1');
+        expect(messages[0]?.text).not.toContain('Estafeta');
+      }
+    }
 
     const nothing = await s.request('POST', `/orders/${id}/fulfillments`, { token, body: {} });
     expect(nothing.status).toBe(409);
