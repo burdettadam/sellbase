@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   planHostedShipping, stripeHostedShippingSettings, verifyHostedShipping,
   type CartLineWithCatalog, type CheckoutShippingEvidence, type ProviderShippingRate,
+  type StripeHostedShippingSettings,
 } from '../src/index.js';
 
 const line: CartLineWithCatalog = {
@@ -12,7 +13,8 @@ const line: CartLineWithCatalog = {
   title: 'Fixture', variant_title: null, sku: null, unit_price_amount: 34900,
   currency: 'USD', quantity: 1, collection_ids: [], requires_shipping: true, image_url: null,
 };
-const settings = {
+const settings: StripeHostedShippingSettings = {
+  currency: 'USD',
   allowed_countries: ['US'],
   options: [
     { id: 'standard', label: 'Standard', amount: 9900 },
@@ -30,7 +32,8 @@ function fixture() {
   }, settings);
   const rate: ProviderShippingRate = { provider_rate_id: 'shr_fixture', amount: 19900,
     currency: 'USD', store_id: 'store-a', checkout_session_id: 'checkout-a', option_id: 'express' };
-  const shipping: CheckoutShippingEvidence = { provider_rate_id: rate.provider_rate_id,
+  const shipping: CheckoutShippingEvidence = { store_id: 'store-a', checkout_session_id: 'checkout-a',
+    provider_rate_id: rate.provider_rate_id,
     amount: 19900, line_amount: 34900, tax_amount: 0, discount_amount: 0, address: shippingAddress };
   return { context: planned.context, store_id: 'store-a', checkout_session_id: 'checkout-a',
     currency: 'USD', amount: 54800, shipping, rate };
@@ -55,7 +58,7 @@ describe('fixed hosted shipping pricing', () => {
   it('carries aggregate exclusive tax rounding into the fixed delivery charge', () => {
     const planned = planHostedShipping({ currency: 'USD', lines: [{ ...line, unit_price_amount: 1 }],
       tax: { mode: 'exclusive', rate_bps: 1600, applies_to_shipping: true } },
-    { allowed_countries: ['US'], options: [{ id: 'post', label: 'Post', amount: 3 }] });
+    { currency: 'USD', allowed_countries: ['US'], options: [{ id: 'post', label: 'Post', amount: 3 }] });
     expect(planned.context.base_amount).toBe(1);
     expect(planned.provider.options[0]?.amount).toBe(4);
     expect(planned.plan.totals.total_amount).toBe(5);
@@ -74,6 +77,8 @@ describe('fixed hosted shipping pricing', () => {
   });
 
   it('requires shipping and limits unique nonnegative fixed options', () => {
+    expect(() => planHostedShipping({ currency: 'EUR', lines: [{ ...line, currency: 'EUR' }] }, settings)).toThrow();
+    expect(stripeHostedShippingSettings.safeParse({ ...settings, allowed_countries: ['CA'] }).success).toBe(false);
     expect(() => planHostedShipping({ currency: 'USD',
       lines: [{ ...line, product_type: 'digital', requires_shipping: false }] }, settings)).toThrow();
     for (const options of [[], Array.from({ length: 6 }, (_, i) => ({ id: String(i), label: 'Rate', amount: i })),
@@ -102,6 +107,7 @@ describe('verified hosted shipping selection', () => {
   });
 
   it.each([
+    { store_id: 'other' }, { checkout_session_id: 'other' },
     { amount: 19901 }, { line_amount: 34899 }, { tax_amount: 1 }, { discount_amount: 1 },
     { address: { ...shippingAddress, country: 'CA' } },
     { address: { ...shippingAddress, line1: '' } },

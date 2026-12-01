@@ -47,6 +47,16 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         );
       });
       const normalized = adapter.mapEvent(event);
+      // A committed receipt needs no additional provider I/O. Keep the transactional
+      // insert below for concurrent first deliveries. Live-check duplicates still
+      // revisit their separate durable recovery claim.
+      if (normalized?.type === 'refund.updated' ||
+        (normalized?.type === 'checkout.paid' && normalized.shipping)) {
+        const seen = await deps.sql`
+          select event_id from sellbase.processed_webhooks
+           where provider = ${provider} and event_id = ${event.id}`;
+        if (seen.length > 0) return c.json({ received: true, outcome: 'duplicate' });
+      }
       const shippingRate = normalized?.type === 'checkout.paid'
         ? await prepareHostedShipping(deps, storeId, adapter, normalized)
         : null;

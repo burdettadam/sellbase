@@ -3,6 +3,7 @@ import type { CreateCheckoutInput, NormalizedPaymentEvent, ProviderShippingRate 
 import { createTestStore, sendWebhook, sql } from './helpers.js';
 
 const settings = {
+  currency: 'USD',
   allowed_countries: ['US'],
   options: [
     { id: 'standard', label: 'Standard', amount: 9900 },
@@ -69,7 +70,8 @@ async function fixture(options: { exclusive?: boolean; lostResponse?: boolean } 
       type: 'checkout.paid', provider_event_id: 'fixture', checkout_session_id: sessionId,
       provider_session_id: `cs_test_${sessionId}`, provider_payment_id: `pi_${sessionId}`,
       method: 'card', amount: base + delivery, currency: 'USD', raw: {},
-      shipping: { provider_rate_id: `shr_${selectedId}`, amount: delivery, line_amount: base,
+      shipping: { store_id: store.storeId, checkout_session_id: sessionId,
+        provider_rate_id: `shr_${selectedId}`, amount: delivery, line_amount: base,
         tax_amount: 0, discount_amount: 0, address: shippingAddress },
     };
   };
@@ -127,6 +129,33 @@ describe('hosted shipping transaction', () => {
     const [order] = await sql`select total_amount, shipping_amount, shipping_address
       from sellbase.orders where store_id = ${f.store.storeId}`;
     expect(order).toMatchObject({ total_amount: 34900, shipping_amount: 0, shipping_address: shippingAddress });
+  });
+
+  it('serializes concurrent distinct completion events without duplicate consumption', async () => {
+    const f = await fixture();
+    expect((await f.start()).status).toBe(200);
+    const event = f.paid();
+    const results = await Promise.all([
+      sendWebhook(f.store, { id: crypto.randomUUID(), data: event }),
+      sendWebhook(f.store, { id: crypto.randomUUID(), data: event }),
+    ]);
+    expect(results.map((result) => result.status)).toEqual([200, 200]);
+    expect(await f.state()).toEqual({ orders: 1, payments: 1, on_hand: 4, reserved: 0 });
+  });
+
+  it('acknowledges a committed duplicate without depending on another provider lookup', async () => {
+    const f = await fixture();
+    expect((await f.start()).status).toBe(200);
+    const event = { id: crypto.randomUUID(), data: f.paid() };
+    expect((await sendWebhook(f.store, event)).status).toBe(200);
+    let lookups = 0;
+    f.store.payments.adapter.retrieveShippingRate = async () => {
+      lookups += 1;
+      throw new Error('Provider is unavailable after the committed payment');
+    };
+    expect((await sendWebhook(f.store, event)).body.outcome).toBe('duplicate');
+    expect(lookups).toBe(0);
+    expect(await f.state()).toEqual({ orders: 1, payments: 1, on_hand: 4, reserved: 0 });
   });
 
   it.each(['store', 'rate', 'currency', 'country', 'address', 'line', 'amount', 'missing'] as const)(

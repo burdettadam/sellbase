@@ -24,6 +24,8 @@ export interface HostedShippingForProvider {
 
 /** Selected shipping evidence from a verified payment-provider event. */
 export interface CheckoutShippingEvidence {
+  store_id: string;
+  checkout_session_id: string;
   provider_rate_id: string;
   amount: number;
   /** Session merchandise subtotal, including any precomputed tax line. */

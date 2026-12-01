@@ -475,7 +475,8 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
       contact_email: store.contact_email,
       checkout: {
         required_consent: requiredConsentOf(store.settings),
-        ...(hosted && payments?.id === 'stripe' && payments.retrieveShippingRate
+        ...(hosted && hosted.currency === store.default_currency &&
+          payments?.id === 'stripe' && payments.retrieveShippingRate
           ? { shipping_mode: 'stripe_hosted' as const } : {}),
       },
     };
