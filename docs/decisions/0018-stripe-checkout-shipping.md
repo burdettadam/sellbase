@@ -27,15 +27,15 @@ Do not enable this mode by default until the complete hosted-QA acceptance suite
 
 ## Responsibility boundary
 
-| Capability | Owner |
-| --- | --- |
-| Card/payment UI, payment processing, successful-payment receipt | Stripe Checkout |
-| Hosted shipping-address form and configured fixed-rate choice | Stripe Checkout |
-| Payment state, signed provider events, provider refunds | Stripe; Sellbase reconciles verified events into its order ledger |
-| Inventory reservations, finite release/made-to-order capacity, order state | Sellbase |
-| Production queue, ship-by promises, carrier/tracking data, fulfillment state | Sellbase |
-| Customer messages that only confirm payment | Prefer Stripe's receipt; avoid duplicate Sellbase mail |
-| Messages containing made-to-order timing, digital entitlements, booking details, shipping/tracking, or other Sellbase-owned state | Sellbase notification outbox |
+| Capability                                                                                                                        | Owner                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Card/payment UI, payment processing, successful-payment receipt                                                                   | Stripe Checkout                                                   |
+| Hosted shipping-address form and configured fixed-rate choice                                                                     | Stripe Checkout                                                   |
+| Payment state, signed provider events, provider refunds                                                                           | Stripe; Sellbase reconciles verified events into its order ledger |
+| Inventory reservations, finite release/made-to-order capacity, order state                                                        | Sellbase                                                          |
+| Production queue, ship-by promises, carrier/tracking data, fulfillment state                                                      | Sellbase                                                          |
+| Customer messages that only confirm payment                                                                                       | Prefer Stripe's receipt; avoid duplicate Sellbase mail            |
+| Messages containing made-to-order timing, digital entitlements, booking details, shipping/tracking, or other Sellbase-owned state | Sellbase notification outbox                                      |
 
 Stripe's receipt must be verified to contain the information needed for the relevant product before suppressing a Sellbase order confirmation. Do not remove messages that contain unique fulfillment or entitlement details. The durable notification outbox remains responsible for those Sellbase-owned messages.
 

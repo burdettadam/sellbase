@@ -69,6 +69,7 @@ export function useCart() {
 
   const store = (cart: CartView) => {
     queryClient.setQueryData(keys.cart(cart.token), cart);
+    void queryClient.invalidateQueries({ queryKey: ['sellbase', 'shipping', cart.token] });
     if (cart.token !== token) setToken(cart.token);
     return cart;
   };
@@ -82,8 +83,12 @@ export function useCart() {
 
   const mutation = useMutation(
     {
-      mutationFn: async (action: (t: string) => Promise<CartView>) =>
-        store(await action(await ensureToken())),
+      mutationFn: async (action: (t: string) => Promise<CartView>) => {
+        const cart = await action(await ensureToken());
+        // Also cancel a first quote with no cached data before starting its replacement.
+        await queryClient.cancelQueries({ queryKey: ['sellbase', 'shipping', cart.token] });
+        return store(cart);
+      },
     },
     queryClient,
   );

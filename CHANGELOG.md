@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Shipping quote totals:** cart shipping options include optional server-calculated full-payment totals, including shipping tax and discounts. Clients can show the selected quote without inferring tax from rounded cart amounts. Active React shipping quotes refresh after cart mutations; checkout still recomputes current totals before payment. Redeploy the API and update consuming clients; no migration is needed. See [shipping quote totals](docs/decisions/0028-shipping-quote-totals.md).
+
 - **Concurrent downloads:** digital grants claim their allowance in one guarded database update. Two requests for the final allowed download yield one redirect and one HTTP 403; expired or removed grants cannot pass a stale eligibility read. Only the winning claim calls Storage. The existing count-before-signing policy remains: a signing failure or lost response still consumes that allowance. Redeploy the API function to apply this correction; no migration is needed. See [download consumption](docs/decisions/0027-atomic-download-limits.md).
 
 - **Edge jobs startup:** the scheduled worker resolves its existing store lookup during module initialization, before serving requests. Missing-store and connection failures remain nonfatal and are not logged. Authorized runs keep the same SQL client and existing job queries; cold requests, including unauthorized ones, wait for the initial lookup to settle. Startup regressions and the full API/unit qualification passed. Redeploy the jobs function to apply this change; no migration is needed. Hosted acceptance, including Boot and total gateway latency, remains pending.

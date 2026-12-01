@@ -783,7 +783,18 @@ export const routes = {
     auth: publicAuth,
     params: cartTokenParam,
     body: z.object({ address: address.optional() }),
-    response: z.object({ rates: z.array(shippingRateView) }),
+    response: z.object({
+      rates: z.array(
+        shippingRateView.extend({
+          totals: totalsView
+            .omit({ deposit_amount: true })
+            .optional()
+            .describe(
+              'Server-calculated full-payment totals for this option. Recomputed at checkout; not a reservation.',
+            ),
+        }),
+      ),
+    }),
   },
   checkoutStart: {
     id: 'checkoutStart',
