@@ -223,7 +223,11 @@ describe('provider refund reconciliation', () => {
       expect((await f.send()).status).toBe(200);
       f.current.status = staleStatus;
       const stale = await prepareProviderRefund(
-        f.store.deps, f.store.storeId, 'stripe', f.store.payments.adapter, f.event().data,
+        f.store.deps,
+        f.store.storeId,
+        'stripe',
+        f.store.payments.adapter,
+        f.event().data,
       );
       if (!stale) throw new Error('Missing prepared refund');
 
@@ -232,9 +236,11 @@ describe('provider refund reconciliation', () => {
       f.current.status = 'succeeded';
       const before = await f.state();
       expect((await f.send()).body.outcome).toBe('refund_unchanged');
-      await expect(sql.begin((tx) =>
-        recordProviderRefund(tx, f.store.storeId, 'stripe', stale, 'evt_stale_noop'),
-      )).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(
+        sql.begin((tx) =>
+          recordProviderRefund(tx, f.store.storeId, 'stripe', stale, 'evt_stale_noop'),
+        ),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       const after = await f.state();
       expect(after.ledger).toEqual(before.ledger);
       expect(after.refunds).toEqual(before.refunds);
