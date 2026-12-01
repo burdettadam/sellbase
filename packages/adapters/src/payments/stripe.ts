@@ -14,6 +14,7 @@ import {
   stripeHostedShippingParams,
   stripeShippingRate,
 } from './stripe-shipping.js';
+import { STRIPE_REFUND_EVENTS, mapStripeRefundEvent, stripeRefund } from './stripe-refunds.js';
 
 /**
  * Stripe's official SDK uses Fetch and WebCrypto in Deno Edge Functions, Node
@@ -23,12 +24,17 @@ import {
 
 /** Pinned so payloads do not change when the account's default version moves. */
 export const STRIPE_API_VERSION = '2024-06-20';
-/** Checkout events Sellbase needs (orders, balances, expiry, live checks). */
+/** SDK 23 types describe a newer API; retain this field on our pinned wire contract. */
+type Stripe2024CheckoutParams = Stripe.Checkout.SessionCreateParams & {
+  payment_method_types: ['card'];
+};
+/** Checkout and refund events Sellbase needs for its local payment ledger. */
 export const STRIPE_WEBHOOK_EVENTS = [
   'checkout.session.completed',
   'checkout.session.async_payment_succeeded',
   'checkout.session.async_payment_failed',
   'checkout.session.expired',
+  ...STRIPE_REFUND_EVENTS,
 ] satisfies Stripe.WebhookEndpointCreateParams.EnabledEvent[];
 /** Stripe Checkout sessions must live at least 30 minutes. */
 const MIN_SESSION_MS = 31 * 60_000;
@@ -239,7 +245,7 @@ export function stripePayments(options: {
         : stripeHostedShippingParams(input);
       if (hostedShipping) metadata.sellbase_shipping_mode = 'stripe_hosted';
       const reference = input.live_check_id ?? input.order_id ?? input.checkout_session_id;
-      const params: Stripe.Checkout.SessionCreateParams = {
+      const params: Stripe2024CheckoutParams = {
         mode: 'payment',
         customer_email: input.email,
         ...(reference !== null ? { client_reference_id: reference } : {}),
@@ -358,6 +364,7 @@ export function stripePayments(options: {
     },
 
     mapEvent(evt: ProviderEvent): NormalizedPaymentEvent | null {
+      if (STRIPE_REFUND_EVENTS.some((type) => type === evt.type)) return mapStripeRefundEvent(evt);
       if (!STRIPE_WEBHOOK_EVENTS.some((type) => type === evt.type)) return null;
       const reference = checkoutReferenceSchema.safeParse(evt);
       if (reference.success) {
@@ -498,7 +505,14 @@ export function stripePayments(options: {
           {
             payment_intent: input.provider_payment_id,
             amount: input.amount,
-            metadata: { reason: input.reason },
+            metadata: {
+              reason: input.reason,
+              ...(input.refund_id !== undefined ? { sellbase_refund_id: input.refund_id } : {}),
+              ...(input.store_id !== undefined ? { sellbase_store_id: input.store_id } : {}),
+              ...(input.notify_customer !== undefined
+                ? { sellbase_notify_customer: String(input.notify_customer) }
+                : {}),
+            },
           },
           { idempotencyKey: input.idempotency_key },
         ),
@@ -512,6 +526,12 @@ export function stripePayments(options: {
               ? 'failed'
               : 'pending',
       };
+    },
+
+    async retrieveRefund(id) {
+      return stripeRefund(
+        await stripeResult(client.refunds.retrieve(id, { expand: ['payment_intent'] })),
+      );
     },
 
     async sandboxCharge(input) {
