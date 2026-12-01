@@ -8,6 +8,9 @@ import {
   type NormalizedPaymentEvent,
   type NotifyMessage,
   type PaymentsAdapter,
+  type RefundOperation,
+  type RefundResult,
+  type RefundLookupInput,
 } from '@sellbase/core';
 import {
   createApiApp,
@@ -33,6 +36,32 @@ export function fakePayments() {
   const states = new Map<string, CheckoutProviderStatus>();
   const expired: string[] = [];
   const refunds: { provider_payment_id: string; amount: number; idempotency_key: string }[] = [];
+  const accountId = `acct_${crypto.randomUUID().replace(/-/g, '')}`;
+  const refundLedger = new Map<
+    string,
+    {
+      provider_payment_id: string;
+      amount: number;
+      reason: string;
+      operation?: RefundOperation;
+      result: RefundResult;
+    }
+  >();
+  const refundLookups: Omit<RefundLookupInput, 'signal'>[] = [];
+  const operationFields = [
+    'refund_id',
+    'store_id',
+    'order_id',
+    'provider_payment_id',
+    'amount',
+    'currency',
+    'provider_account_id',
+    'provider_mode',
+  ] as const;
+  const sameOperation = (a: RefundOperation | undefined, b: RefundOperation | undefined) =>
+    a === undefined || b === undefined
+      ? a === b
+      : operationFields.every((key) => a[key] === b[key]);
   const adapter: PaymentsAdapter = {
     id: 'stripe',
     supportedMethods: () => ['card'],
@@ -78,19 +107,90 @@ export function fakePayments() {
         currency: input.currency,
       };
     },
+    mode: () => 'test',
+    async account({ signal } = {}) {
+      signal?.throwIfAborted();
+      return {
+        id: accountId,
+        name: 'Fake Stripe account',
+        country: 'MX',
+        default_currency: 'MXN',
+        mode: 'test',
+        charges_enabled: true,
+        payouts_enabled: true,
+        details_submitted: true,
+      };
+    },
     async refund(input) {
+      if (
+        input.operation &&
+        (input.operation.provider_account_id !== accountId ||
+          input.operation.provider_mode !== 'test' ||
+          input.operation.provider_payment_id !== input.provider_payment_id ||
+          input.operation.amount !== input.amount ||
+          input.idempotency_key !== `refund-${input.operation.refund_id}`)
+      )
+        throw new Error('Fake refund context mismatch');
       refunds.push({
         provider_payment_id: input.provider_payment_id,
         amount: input.amount,
         idempotency_key: input.idempotency_key,
       });
-      return { provider_refund_id: `re_${refunds.length}`, status: 'succeeded' };
+      const existing = refundLedger.get(input.idempotency_key);
+      if (existing) {
+        if (
+          existing.provider_payment_id !== input.provider_payment_id ||
+          existing.amount !== input.amount ||
+          existing.reason !== input.reason ||
+          !sameOperation(existing.operation, input.operation)
+        ) {
+          throw new Error('Fake provider idempotency conflict');
+        }
+        return { ...existing.result };
+      }
+      const result: RefundResult = {
+        provider_refund_id: `re_${crypto.randomUUID().replace(/-/g, '')}`,
+        status: 'succeeded',
+      };
+      refundLedger.set(input.idempotency_key, {
+        provider_payment_id: input.provider_payment_id,
+        amount: input.amount,
+        reason: input.reason,
+        ...(input.operation ? { operation: { ...input.operation } } : {}),
+        result: { ...result },
+      });
+      return result;
+    },
+    async lookupRefund(input) {
+      const { signal, ...snapshot } = input;
+      signal?.throwIfAborted();
+      refundLookups.push({ ...snapshot });
+      if (input.provider_account_id !== accountId || input.provider_mode !== 'test') {
+        throw new Error('Fake provider account or mode mismatch');
+      }
+      const candidates = [...refundLedger.values()].filter(
+        (entry) => entry.operation?.refund_id === input.refund_id,
+      );
+      if (candidates.length === 0) return null;
+      if (candidates.length !== 1) throw new Error('Ambiguous fake refund operation');
+      const entry = candidates[0];
+      if (
+        !entry ||
+        !sameOperation(entry.operation, input) ||
+        entry.provider_payment_id !== input.provider_payment_id ||
+        entry.amount !== input.amount ||
+        (input.provider_refund_id && input.provider_refund_id !== entry.result.provider_refund_id)
+      ) {
+        throw new Error('Fake refund does not match its operation');
+      }
+      signal?.throwIfAborted();
+      return { ...entry.result };
     },
     async test() {
       return { ok: true, message: 'fake ok' };
     },
   };
-  return { adapter, created, refunds, states, expired };
+  return { adapter, created, refunds, states, expired, accountId, refundLedger, refundLookups };
 }
 
 export interface TestStore {
