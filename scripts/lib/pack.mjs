@@ -10,9 +10,9 @@ export const PUBLISHABLE = ['core', 'sdk', 'react', 'admin', 'mcp', 'cli'];
 export async function packSellbase(repo) {
   const run = (args, cwd) => execFileSync('pnpm', args, { cwd, stdio: 'pipe' });
   const packs = await mkdtemp(join(tmpdir(), 'sellbase-packs-'));
-  run(['--filter', '@sellbase/api', 'build'], repo);
+  run(['--filter', '@sellbase/api...', 'build'], repo);
   for (const name of PUBLISHABLE) {
-    run(['--filter', name === 'cli' ? 'sellbase' : `@sellbase/${name}`, 'build'], repo);
+    run(['--filter', name === 'cli' ? '{./packages/cli}...' : `@sellbase/${name}`, 'build'], repo);
     run(['pack', '--pack-destination', packs], join(repo, 'packages', name));
   }
   const tarball = (prefix) =>
