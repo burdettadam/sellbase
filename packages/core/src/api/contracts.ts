@@ -204,6 +204,9 @@ export const shippingRateView = z.object({
 export const checkoutStartBody = z.object({
   cart_token: z.string().min(20),
   email: email.describe('Where the order confirmation and download links are sent.'),
+  shipping_mode: z.enum(['merchant', 'stripe_hosted']).optional().describe(
+    'Omit for merchant shipping. stripe_hosted requires enabled store settings and full payment.',
+  ),
   shipping_address: address.optional().describe('Required when the cart has items to ship.'),
   shipping_rate_id: z
     .string()
@@ -410,7 +413,10 @@ export const storefrontStoreView = z.object({
   currency,
   locale: z.string(),
   contact_email: z.string().nullable(),
-  checkout: z.object({ required_consent: z.string().nullable() }),
+  checkout: z.object({
+    required_consent: z.string().nullable(),
+    shipping_mode: z.enum(['merchant', 'stripe_hosted']).optional(),
+  }),
 });
 
 const cartTokenParam = z.object({ token: z.string().min(20) });
@@ -1866,3 +1872,4 @@ export const routeList: readonly RouteDef[] = Object.values(routes);
 
 /** Valid scopes, re-exported for token UIs. */
 export const API_SCOPES = apiScope.options;
+

@@ -16,6 +16,32 @@ export interface CheckoutLineForProvider {
   image_url?: string;
 }
 
+export interface HostedShippingForProvider {
+  allowed_countries: string[];
+  /** Final fixed charges in the checkout currency, including local tax/discounts. */
+  options: { id: string; label: string; amount: number }[];
+}
+
+/** Selected shipping evidence from a verified payment-provider event. */
+export interface CheckoutShippingEvidence {
+  provider_rate_id: string;
+  amount: number;
+  /** Session merchandise subtotal, including any precomputed tax line. */
+  line_amount: number;
+  tax_amount: number;
+  discount_amount: number;
+  address: Address;
+}
+
+export interface ProviderShippingRate {
+  provider_rate_id: string;
+  amount: number;
+  currency: string;
+  store_id: string;
+  checkout_session_id: string;
+  option_id: string;
+}
+
 export interface CreateCheckoutInput {
   /** Sellbase checkout session, or null for a balance payment on an existing order. */
   checkout_session_id: string | null;
@@ -29,6 +55,7 @@ export interface CreateCheckoutInput {
   email: string;
   lines: CheckoutLineForProvider[];
   shipping_amount: number;
+  hosted_shipping?: HostedShippingForProvider;
   success_url: string;
   cancel_url: string;
   /** Target hold expiry. Providers with a longer minimum must confirm cancellation. */
@@ -76,6 +103,7 @@ export type NormalizedPaymentEvent =
       amount: number;
       currency: string;
       raw: unknown;
+      shipping?: CheckoutShippingEvidence;
     }
   | {
       type: 'checkout.expired';
@@ -171,6 +199,8 @@ export interface PaymentsAdapter {
   id: string;
   supportedMethods(country: string, currency: string): PaymentMethod[];
   createCheckout(input: CreateCheckoutInput): Promise<CreateCheckoutResult>;
+  /** Retrieve the immutable provider rate and its checkout binding; never quote client input. */
+  retrieveShippingRate?(provider_rate_id: string): Promise<ProviderShippingRate>;
   /**
    * Confirm a session's state, expiring it if still open. Only `expired` authorizes
    * releasing a hold. Errors (including 404s/timeouts) must never imply expiry.
@@ -270,3 +300,4 @@ export interface NotifyAdapter {
   send(message: NotifyMessage): Promise<{ provider_message_id: string }>;
   test(): Promise<{ ok: boolean; message: string }>;
 }
+
