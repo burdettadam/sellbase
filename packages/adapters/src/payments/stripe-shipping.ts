@@ -88,6 +88,7 @@ const shippingDetails = z.object({
 const paidShipping = z.object({
   object: z.object({
     amount_subtotal: money,
+    client_reference_id: binding,
     metadata: z.object({
       sellbase_shipping_mode: z.literal('stripe_hosted'),
       sellbase_store_id: binding,
@@ -110,8 +111,9 @@ const paidShipping = z.object({
   }),
 }).refine(
   ({ object }) => object.shipping_cost.amount_subtotal === object.shipping_cost.amount_total &&
-    object.total_details.amount_shipping === object.shipping_cost.amount_total,
-  { message: 'Stripe shipping totals must match the selected final-price rate.' },
+    object.total_details.amount_shipping === object.shipping_cost.amount_total &&
+    object.client_reference_id === object.metadata.sellbase_checkout_session_id,
+  { message: 'Stripe shipping totals and checkout references must match.' },
 );
 
 /** Only call for an opted-in paid event; manual and expired events retain their old path. */
@@ -119,6 +121,8 @@ export function stripeCheckoutShipping(event: ProviderEvent) {
   const { object } = parseShipping(paidShipping, event.data, 'payment evidence');
   const shipping = object.shipping_details;
   return {
+    store_id: object.metadata.sellbase_store_id,
+    checkout_session_id: object.metadata.sellbase_checkout_session_id,
     provider_rate_id: typeof object.shipping_cost.shipping_rate === 'string'
       ? object.shipping_cost.shipping_rate
       : object.shipping_cost.shipping_rate.id,
