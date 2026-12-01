@@ -264,6 +264,36 @@ export const DOCS: DocSection[] = [
     text: '## Revertir\n\nPrefiere una corrección hacia adelante: quitar estas protecciones restaura el riesgo de sobreventa. Si es imprescindible revertir, detén checkout y jobs, concilia las sesiones y restaura las funciones previas antes de quitar las tres columnas. El encabezado de la migración lista sus fuentes y `scripts/acceptance.mjs` prueba esa reversión y actualización en una base local de pruebas. Nunca ejecutes ese fixture en producción.',
   },
   {
+    source: 'docs/guides/stripe-hosted-shipping.md',
+    title: 'Stripe-hosted shipping',
+    text: '# Stripe-hosted shipping\n\nThis optional mode lets Stripe Checkout collect the recipient address and offer one to five fixed delivery choices. Existing stores and clients continue using merchant shipping until both the store setting and request mode opt in. Production activation is a separate decision.',
+  },
+  {
+    source: 'docs/guides/stripe-hosted-shipping.md',
+    title: 'Stripe-hosted shipping › Configure a store',
+    text: '## Configure a store\n\nUse the authenticated store settings API/MCP with settings:write. These amounts are synthetic examples in the store currency\'s minor units, not recommended merchant prices:\n\n```json\n{\n  "settings": {\n    "checkout": {\n      "stripe_hosted_shipping": {\n        "currency": "USD",\n        "allowed_countries": ["US"],\n        "options": [\n          { "id": "standard", "label": "Standard delivery", "amount": 500 },\n          { "id": "free", "label": "Free delivery", "amount": 0 }\n        ]\n      }\n    }\n  }\n}\n```\n\nThe initial opt-in accepts US delivery only. The existing order address schema requires a city and postal code; broader destinations require country-aware validation and separate hosted acceptance before being added. Each choice is bound to the configured currency. Carts using another currency retain merchant shipping. Use merchant shipping for destination-dependent prices, pickup without an address, or carrier quotes.\n\nGET /storefront/store exposes checkout.shipping_mode = stripe_hosted only when configuration and a capable Stripe adapter exist. Updated React and web-component checkouts send shipping_mode = stripe_hosted for a shipping cart with full payment. A custom storefront can send that field with email, cart_token, success_url and cancel_url. Do not present a provisional cart amount as the final delivered price: the buyer chooses delivery and sees the final amount on Stripe.\n\nOmitting shipping_mode retains the existing merchant address/rate flow. Deposits require merchant shipping. Digital-only carts do not collect shipping. Set stripe_hosted_shipping to null to disable new hosted checkouts; in-flight sessions retain their frozen options and can still reconcile.',
+  },
+  {
+    source: 'docs/guides/stripe-hosted-shipping.md',
+    title: 'Stripe-hosted shipping › Financial and fulfillment boundary',
+    text: '## Financial and fulfillment boundary\n\nSellbase computes discounts and local tax for each option before creating the provider session. Stripe receives final shipping charges and already-priced merchandise lines. For exclusive local tax, the fixed delivery charge includes the exact difference in total tax from adding delivery, including rounding. Stripe Tax and provider promotion codes remain off; they must not be applied a second time.\n\nThe signed paid session must match the stored checkout, provider session, currency, allowed destination, immutable rate binding, merchandise subtotal and selected final total. The server retrieves the selected Stripe rate through the SDK and validates its store/checkout/option metadata. Address and monetary snapshots are committed with order placement and the webhook receipt. The selected delivery snapshot is also stored under order.metadata.shipping_selection.\n\nThis does not buy a label, promise a shipping date, release production capacity, replace inventory reservations, or activate live payments. Carrier tracking and order/fulfillment messages remain Sellbase responsibilities.',
+  },
+  {
+    source: 'docs/guides/stripe-hosted-shipping.md',
+    title: 'Stripe-hosted shipping › Acceptance before enabling a shop',
+    text: '## Acceptance before enabling a shop\n\n1. Run affected core, adapter, API, web-component, type and build checks.\n2. In isolated QA using Stripe TEST, complete paid and zero-cost delivery choices and verify the exact address/option/order totals.\n3. Replay a delivery and a distinct completion event; verify one order, one payment and one inventory consumption.\n4. Verify missing/changed rate, address, country, subtotal, total and currency are rejected with no committed receipt or order effect.\n5. Verify a lost creation response or rate lookup failure retains inventory and recovers on a valid retry.\n6. Verify merchant shipping, digital delivery and service deposits still work.\n\nUnit/integration fixtures establish code behavior. A hosted TEST purchase remains a separate acceptance gate. TEST does not prove automatic live receipt delivery; see ADR 0029.',
+  },
+  {
+    source: 'docs/guides/stripe-hosted-shipping.md',
+    title: 'Stripe-hosted shipping › Español',
+    text: '## Español\n\nEste modo opcional permite que Stripe Checkout recopile la dirección y presente entre una y cinco tarifas fijas. Las tiendas y clientes existentes conservan el envío gestionado por la tienda mientras no activen la configuración y envíen shipping_mode = stripe_hosted.\n\nLas tarifas deben ser válidas para todos los países permitidos. Para tarifas por destino, recogida sin dirección o cotizaciones de transportistas, conserve el flujo de la tienda. Los anticipos también usan ese flujo. Los carritos solo digitales no recopilan envío.\n\nSellbase calcula descuentos e impuestos locales antes del pago y conserva una instantánea por opción. Stripe recibe importes finales; Stripe Tax y los descuentos del proveedor permanecen desactivados. El servidor valida el evento firmado, la sesión, la moneda, la tarifa, el país, la dirección y el total antes de crear el pedido. No se compran etiquetas ni se activan pagos reales.\n\nAntes de activar una tienda, ejecute las pruebas y una compra alojada en Stripe TEST, verifique dirección/importes y repita eventos para demostrar que no se duplican pedidos, pagos ni consumo de inventario. Las pruebas TEST no demuestran el envío automático de recibos en producción.',
+  },
+  {
+    source: 'docs/guides/stripe-hosted-shipping.md',
+    title: 'Stripe-hosted shipping › Provider references',
+    text: '## Provider references\n\n- [Create a Checkout Session](https://docs.stripe.com/api/checkout/sessions/create)\n- [Checkout Session at API 2024-06-20](https://docs.stripe.com/api/checkout/sessions/object?api-version=2024-06-20)\n- [Retrieve a shipping rate](https://docs.stripe.com/api/shipping_rates/retrieve)',
+  },
+  {
     source: 'docs/guides/stripe-live.md',
     title: 'Cobrar de verdad con Stripe',
     text: '# Cobrar de verdad con Stripe\n\nEsta guía lleva una tienda Sellbase de modo prueba a pagos reales. Tu agente de IA puede hacer casi todo (`skills/configure-payments`), pero dos pasos son tuyos: activar la cuenta de Stripe y pagar la verificación.',
