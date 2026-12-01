@@ -182,7 +182,9 @@ export async function prepareProviderRefund(
     if (operation) {
       // This bounded read verifies the original account/mode, PaymentIntent and
       // every operation metadata field, just as the durable recovery worker does.
-      const found = await adapter.lookupRefund!({
+      if (!candidate || !adapter.lookupRefund)
+        throw new Error('The recoverable refund reader is unavailable.');
+      const found = await adapter.lookupRefund({
         ...operation,
         provider_refund_id: event.provider_refund_id,
       });
@@ -197,10 +199,11 @@ export async function prepareProviderRefund(
         status: found.status,
         refund_id: operation.refund_id,
         store_id: operation.store_id,
-        notify_customer: candidate!.notify_customer === true,
+        notify_customer: candidate.notify_customer === true,
       };
     } else {
-      current = await adapter.retrieveRefund!(event.provider_refund_id);
+      if (!adapter.retrieveRefund) throw new Error('The current refund reader is unavailable.');
+      current = await adapter.retrieveRefund(event.provider_refund_id);
     }
   } catch {
     // Provider diagnostics can contain private data. Keep the receipt uncommitted
@@ -428,8 +431,10 @@ export async function recordProviderRefund(
     if (!created) throw new Error('Refund insert returned no row');
     refund = created;
   }
+  const actorType = refund.reconciliation_version === 1 ? refund.actor_type : 'webhook';
+  if (!actorType) throw invalid('The refund no longer matches its immutable recovery context.');
   return applyRefundState(tx, order, refund, current, {
-    actor_type: refund.reconciliation_version === 1 ? refund.actor_type! : 'webhook',
+    actor_type: actorType,
     actor_id: refund.reconciliation_version === 1 ? refund.created_by : null,
     // Recoverable claims use the persisted merchant notification choice. Stripe owns
     // external-refund receipts; this path must not send a second payment email.

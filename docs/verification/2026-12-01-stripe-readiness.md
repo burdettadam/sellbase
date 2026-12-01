@@ -18,18 +18,18 @@ was rerun against the final documentation commit.
 
 Runtime: native Windows, Node **24.22.3**, pnpm **10.34.5**.
 
-| Check | Result | Scope |
-| --- | --- | --- |
-| Frozen offline installation | PASS | Locked dependency graph |
-| Core unit tests | PASS — 165 | Unit paths unchanged by the later API-only refund fix |
-| Adapter unit tests | PASS — 205 | Same evidence boundary as core |
-| Web unit tests | PASS — 15 | Same evidence boundary as core; **385 unit tests total** |
-| API database integration | PASS — 381 tests in 35 files | Includes **17 hosted-shipping** and **19 refund-reconciliation** tests at `81bd430` |
-| Affected typechecks | PASS — 4 | Core, adapters, web and API |
-| Full build | PASS — 9/9 | Includes MCP build |
-| Lint | PASS | Zero warnings |
-| Examples check | PASS | Generated/example integration contracts |
-| Documentation check | PASS | 112 sections and 16 components after regeneration in `0e2d94b` |
+| Check                       | Result                       | Scope                                                                               |
+| --------------------------- | ---------------------------- | ----------------------------------------------------------------------------------- |
+| Frozen offline installation | PASS                         | Locked dependency graph                                                             |
+| Core unit tests             | PASS — 165                   | Unit paths unchanged by the later API-only refund fix                               |
+| Adapter unit tests          | PASS — 205                   | Same evidence boundary as core                                                      |
+| Web unit tests              | PASS — 15                    | Same evidence boundary as core; **385 unit tests total**                            |
+| API database integration    | PASS — 381 tests in 35 files | Includes **17 hosted-shipping** and **19 refund-reconciliation** tests at `81bd430` |
+| Affected typechecks         | PASS — 4                     | Core, adapters, web and API                                                         |
+| Full build                  | PASS — 9/9                   | Includes MCP build                                                                  |
+| Lint                        | PASS                         | Zero warnings                                                                       |
+| Examples check              | PASS                         | Generated/example integration contracts                                             |
+| Documentation check         | PASS                         | 112 sections and 16 components after regeneration in `0e2d94b`                      |
 
 The first build attempt lacked `chmod` on the transient process PATH. Adding
 the already-installed Git `usr/bin` directory for that process resolved it;
@@ -57,12 +57,12 @@ Native verification receipt SHA-256:
 
 ## Responsibility boundary
 
-| Stripe responsibility | Sellbase responsibility |
-| --- | --- |
-| Official SDK transport and provider payment/refund objects | Durable request identities, authorization, audit and order/payment binding |
+| Stripe responsibility                                                           | Sellbase responsibility                                                                                         |
+| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Official SDK transport and provider payment/refund objects                      | Durable request identities, authorization, audit and order/payment binding                                      |
 | Hosted address collection and selection among configured fixed shipping options | Allowed-country/currency configuration, immutable checkout expectations and verified final-total reconciliation |
-| Financial refund state, including Dashboard-initiated refunds | Signed-event validation, current-state retrieval, concurrency control and exactly-once local financial effects |
-| Payment receipt capabilities | Distinct order, fulfillment, download, booking and operational notifications |
+| Financial refund state, including Dashboard-initiated refunds                   | Signed-event validation, current-state retrieval, concurrency control and exactly-once local financial effects  |
+| Payment receipt capabilities                                                    | Distinct order, fulfillment, download, booking and operational notifications                                    |
 
 Initial hosted shipping is opt-in, restricted to **U.S. destinations**, fixed
 options bound to the checkout currency, and **full-payment** checkouts. The

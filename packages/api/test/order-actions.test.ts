@@ -228,8 +228,7 @@ describe('fulfill', () => {
     expect(rest.body).toMatchObject({ fulfillment_status: 'fulfilled', status: 'completed' });
 
     const restShipment = rest.body.fulfillments.find(
-      (f: { id: string; type: string }) =>
-        f.type === 'shipment' && f.id !== partialShipment.id,
+      (f: { id: string; type: string }) => f.type === 'shipment' && f.id !== partialShipment.id,
     );
     expect(restShipment).toBeDefined();
     expect(restShipment.shipment).toMatchObject({

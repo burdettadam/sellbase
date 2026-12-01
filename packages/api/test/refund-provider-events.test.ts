@@ -38,23 +38,25 @@ async function fixture() {
     structuredClone(current),
   );
   store.payments.adapter.retrieveRefund = retrieve;
-  const lookup = vi.fn<(input: RefundLookupInput) => Promise<RefundResult | null>>(async (input) => {
-    input.signal?.throwIfAborted();
-    if (
-      input.refund_id !== current.refund_id ||
-      input.store_id !== store.storeId ||
-      input.order_id !== order.id ||
-      input.provider_account_id !== store.payments.accountId ||
-      input.provider_mode !== 'test' ||
-      input.provider_payment_id !== current.provider_payment_id ||
-      input.amount !== current.amount ||
-      input.currency !== current.currency ||
-      (input.provider_refund_id != null &&
-        input.provider_refund_id !== current.provider_refund_id)
-    )
-      throw new Error('Synthetic durable refund identity mismatch');
-    return { provider_refund_id: current.provider_refund_id, status: current.status };
-  });
+  const lookup = vi.fn<(input: RefundLookupInput) => Promise<RefundResult | null>>(
+    async (input) => {
+      input.signal?.throwIfAborted();
+      if (
+        input.refund_id !== current.refund_id ||
+        input.store_id !== store.storeId ||
+        input.order_id !== order.id ||
+        input.provider_account_id !== store.payments.accountId ||
+        input.provider_mode !== 'test' ||
+        input.provider_payment_id !== current.provider_payment_id ||
+        input.amount !== current.amount ||
+        input.currency !== current.currency ||
+        (input.provider_refund_id != null &&
+          input.provider_refund_id !== current.provider_refund_id)
+      )
+        throw new Error('Synthetic durable refund identity mismatch');
+      return { provider_refund_id: current.provider_refund_id, status: current.status };
+    },
+  );
   store.payments.adapter.lookupRefund = lookup;
   const event = (overrides: Partial<ProviderRefund> = {}, id = `evt_${crypto.randomUUID()}`) => ({
     id,
@@ -377,7 +379,6 @@ describe('provider refund reconciliation', () => {
   });
 });
 
-
 /** Leave the real durable claim pending, as if the provider accepted a lost POST response. */
 async function lostCreate(f: Awaited<ReturnType<typeof fixture>>, notify = false) {
   const provider = vi
@@ -387,7 +388,8 @@ async function lostCreate(f: Awaited<ReturnType<typeof fixture>>, notify = false
         throw new Error('Missing recoverable refund claim');
       f.current.refund_id = input.refund_id;
       f.current.store_id = input.store_id;
-      f.current.notify_customer = input.notify_customer;
+      if (input.notify_customer === undefined) delete f.current.notify_customer;
+      else f.current.notify_customer = input.notify_customer;
       throw new Error('Response lost after provider acceptance');
     });
   expect((await f.refund(crypto.randomUUID(), 2500, notify)).status).toBe(500);
@@ -464,26 +466,29 @@ describe('durable recovery and verified webhook ownership', () => {
   it.each([
     { notify: false, metadata: true },
     { notify: true, metadata: undefined },
-  ])('retains durable notify=$notify and actor intent despite provider metadata', async ({ notify, metadata }) => {
-    const f = await fixture();
-    await lostCreate(f, notify);
-    if (metadata === undefined) delete f.current.notify_customer;
-    else f.current.notify_customer = metadata;
-    const [claim] = await sql`
+  ])(
+    'retains durable notify=$notify and actor intent despite provider metadata',
+    async ({ notify, metadata }) => {
+      const f = await fixture();
+      await lostCreate(f, notify);
+      if (metadata === undefined) delete f.current.notify_customer;
+      else f.current.notify_customer = metadata;
+      const [claim] = await sql`
       select notify_customer, actor_type, created_by from sellbase.refunds
        where id = ${f.current.refund_id!}`;
-    expect(claim).toMatchObject({ notify_customer: notify, actor_type: 'token' });
-    expect((await f.send()).status).toBe(200);
-    const state = await f.state();
-    expect(state.events).toHaveLength(1);
-    expect(state.events[0]?.payload.notify).toBe(notify);
-    const [timeline] = await sql`
+      expect(claim).toMatchObject({ notify_customer: notify, actor_type: 'token' });
+      expect((await f.send()).status).toBe(200);
+      const state = await f.state();
+      expect(state.events).toHaveLength(1);
+      expect(state.events[0]?.payload.notify).toBe(notify);
+      const [timeline] = await sql`
       select actor_type, actor_id from sellbase.order_events
        where order_id = ${f.orderId} and type = 'refund.created'`;
-    expect(timeline).toEqual({ actor_type: claim!.actor_type, actor_id: claim!.created_by });
-    expect(f.lookup).toHaveBeenCalledTimes(1);
-    expect(f.retrieve).not.toHaveBeenCalled();
-  });
+      expect(timeline).toEqual({ actor_type: claim!.actor_type, actor_id: claim!.created_by });
+      expect(f.lookup).toHaveBeenCalledTimes(1);
+      expect(f.retrieve).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['provider_account_id', 'provider_mode'] as const)(
     'rejects a webhook when the durable %s no longer matches the connected account',
