@@ -15,6 +15,13 @@ import {
   stripeShippingRate,
 } from './stripe-shipping.js';
 import { STRIPE_REFUND_EVENTS, mapStripeRefundEvent, stripeRefund } from './stripe-refunds.js';
+import {
+  STRIPE_DISCOUNT_MAX_LINES,
+  stripeCheckoutDiscounts,
+  stripeDiscountLineItems,
+  stripeDiscountLinePage,
+  stripeProviderCheckoutDiscounts,
+} from './stripe-discounts.js';
 
 /**
  * Stripe's official SDK uses Fetch and WebCrypto in Deno Edge Functions, Node
@@ -40,6 +47,8 @@ export const STRIPE_WEBHOOK_EVENTS = [
 const MIN_SESSION_MS = 31 * 60_000;
 /** Bound the entire retrieve/expire/retrieve operation, including response bodies. */
 const CHECKOUT_EXPIRY_TIMEOUT_MS = 5_000;
+/** Bound the Session plus every line-allocation page under one read budget. */
+export const STRIPE_DISCOUNT_READ_TIMEOUT_MS = 10_000;
 /** Match the SDK's normal request budget; expiry has a shorter aggregate budget. */
 const STRIPE_REQUEST_TIMEOUT_MS = 80_000;
 /** Reject webhook timestamps older than this (replay protection). */
@@ -101,6 +110,7 @@ export async function verifyStripeSignature(
 
 /** Line items that add up exactly to `amount_total` (discounts and tax already applied). */
 export function checkoutLineItems(input: CreateCheckoutInput) {
+  if (input.discount_mode === 'stripe_hosted') return stripeDiscountLineItems(input);
   const currency = input.currency.toLowerCase();
   // Each line is sent as one item whose price is the discounted line total, so Stripe
   // shows exactly what Sellbase computed (a per-unit price could not carry split cents).
@@ -192,7 +202,7 @@ export function stripePayments(options: {
 
   function createClient(signal?: AbortSignal) {
     // The SDK has a per-request timeout but no AbortSignal request option. Only
-    // expiration needs this bridge to share its caller/aggregate budget across calls.
+    // expiry and paginated discount reads share an aggregate budget across calls.
     const transport: typeof fetch = signal
       ? (url, init) => {
           signal.throwIfAborted();
@@ -243,6 +253,7 @@ export function stripePayments(options: {
       const hostedShipping =
         input.hosted_shipping === undefined ? undefined : stripeHostedShippingParams(input);
       if (hostedShipping) metadata.sellbase_shipping_mode = 'stripe_hosted';
+      if (input.discount_mode === 'stripe_hosted') metadata.sellbase_discount_mode = 'stripe_hosted';
       const reference = input.live_check_id ?? input.order_id ?? input.checkout_session_id;
       const params: Stripe2024CheckoutParams = {
         mode: 'payment',
@@ -254,6 +265,9 @@ export function stripePayments(options: {
         locale: input.locale?.startsWith('es') ? 'es' : 'auto',
         payment_method_types: ['card'],
         line_items: checkoutLineItems(input),
+        ...(input.discount_mode === 'stripe_hosted'
+          ? { allow_promotion_codes: true, automatic_tax: { enabled: false } }
+          : {}),
         ...(hostedShipping ??
           (input.shipping_amount > 0
             ? {
@@ -400,16 +414,18 @@ export function stripePayments(options: {
         );
       }
       if (
-        obj.metadata?.sellbase_shipping_mode === 'stripe_hosted' &&
+        (obj.metadata?.sellbase_shipping_mode === 'stripe_hosted' ||
+          obj.metadata?.sellbase_discount_mode === 'stripe_hosted') &&
         (!obj.metadata.sellbase_checkout_session_id ||
           !obj.metadata.sellbase_store_id ||
           obj.client_reference_id !== obj.metadata.sellbase_checkout_session_id ||
           obj.metadata.sellbase_payment_kind !== undefined ||
-          obj.metadata.sellbase_order_id !== undefined)
+          obj.metadata.sellbase_order_id !== undefined ||
+          obj.metadata.sellbase_live_check_id !== undefined)
       ) {
         throw sellbaseError(
           'VALIDATION_ERROR',
-          'Stripe hosted shipping is not bound to a cart checkout.',
+          'Stripe hosted checkout is not bound to a cart checkout.',
           'Reconcile the Checkout Session metadata before retrying the event.',
         );
       }
@@ -451,6 +467,12 @@ export function stripePayments(options: {
           (evt.type === 'checkout.session.completed' && obj.payment_status !== 'unpaid'))
           ? stripeCheckoutShipping(evt)
           : undefined;
+      const discounts =
+        obj.metadata?.sellbase_discount_mode === 'stripe_hosted' &&
+        (evt.type === 'checkout.session.async_payment_succeeded' ||
+          (evt.type === 'checkout.session.completed' && obj.payment_status !== 'unpaid'))
+          ? stripeCheckoutDiscounts(evt)
+          : undefined;
       const paid = {
         type: 'checkout.paid' as const,
         provider_event_id: evt.id,
@@ -462,6 +484,7 @@ export function stripePayments(options: {
         currency: obj.currency.toUpperCase(),
         raw: { stripe_checkout_session_id: obj.id, payment_status: obj.payment_status },
         ...(shipping ? { shipping } : {}),
+        ...(discounts ? { discounts } : {}),
       };
       switch (evt.type) {
         case 'checkout.session.completed':
@@ -493,6 +516,53 @@ export function stripePayments(options: {
           };
         default:
           return null;
+      }
+    },
+
+
+    async retrieveCheckoutDiscounts(id) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), STRIPE_DISCOUNT_READ_TIMEOUT_MS);
+      try {
+        const discountClient = createClient(controller.signal);
+        const session = await stripeResult(
+          discountClient.checkout.sessions.retrieve(id, { expand: ['total_details.breakdown'] }),
+        );
+        const lines: unknown[] = [];
+        const seen = new Set<string>();
+        let cursor: string | undefined;
+        for (let pageNumber = 0; pageNumber < STRIPE_DISCOUNT_MAX_LINES; pageNumber++) {
+          controller.signal.throwIfAborted();
+          const page = stripeDiscountLinePage(
+            await stripeResult(discountClient.checkout.sessions.listLineItems(id, {
+              limit: 100,
+              expand: ['data.price.product', 'data.discounts'],
+              ...(cursor === undefined ? {} : { starting_after: cursor }),
+            })),
+          );
+          for (const line of page.data) {
+            if (seen.has(line.id) || lines.length >= STRIPE_DISCOUNT_MAX_LINES) {
+              throw sellbaseError(
+                'VALIDATION_ERROR',
+                'Stripe Checkout line pagination is duplicated or exceeds its creation limit.',
+                'Reconcile the complete line list before retrying the event.',
+              );
+            }
+            seen.add(line.id);
+            lines.push(line);
+          }
+          if (!page.has_more) return stripeProviderCheckoutDiscounts(session, lines, id);
+          const last = page.data.at(-1);
+          if (!last || lines.length >= STRIPE_DISCOUNT_MAX_LINES) break;
+          cursor = last.id;
+        }
+        throw sellbaseError(
+          'VALIDATION_ERROR',
+          'Stripe Checkout line pagination is incomplete.',
+          'Reconcile the complete line list before retrying the event.',
+        );
+      } finally {
+        clearTimeout(timeout);
       }
     },
 

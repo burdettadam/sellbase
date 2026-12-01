@@ -114,6 +114,7 @@ const paidShipping = z
       client_reference_id: binding,
       metadata: z.object({
         sellbase_shipping_mode: z.literal('stripe_hosted'),
+        sellbase_discount_mode: z.literal('stripe_hosted').optional(),
         sellbase_store_id: binding,
         sellbase_checkout_session_id: binding,
       }),
@@ -123,12 +124,12 @@ const paidShipping = z
         amount_tax: z.literal(0),
         shipping_rate: z.union([rateId, z.object({ id: rateId })]),
       }),
-      // These are whole-session adjustments. All tax and discounts are precomputed
-      // into Sellbase's submitted line/rate amounts, so Stripe must add neither.
+      // Provider tax is unsupported. A merchandise discount is allowed only when
+      // the same signed Session opts into the separate allocation-proof contract.
       total_details: z.object({
         amount_shipping: money,
         amount_tax: z.literal(0),
-        amount_discount: z.literal(0),
+        amount_discount: money,
       }),
       shipping_details: shippingDetails,
     }),
@@ -137,6 +138,8 @@ const paidShipping = z
     ({ object }) =>
       object.shipping_cost.amount_subtotal === object.shipping_cost.amount_total &&
       object.total_details.amount_shipping === object.shipping_cost.amount_total &&
+      (object.total_details.amount_discount === 0 ||
+        object.metadata.sellbase_discount_mode === 'stripe_hosted') &&
       object.client_reference_id === object.metadata.sellbase_checkout_session_id,
     { message: 'Stripe shipping totals and checkout references must match.' },
   );
