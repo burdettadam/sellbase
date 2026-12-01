@@ -9,6 +9,11 @@ import {
 } from '@sellbase/core';
 import Stripe from 'stripe';
 import { z } from 'zod';
+import {
+  stripeCheckoutShipping,
+  stripeHostedShippingParams,
+  stripeShippingRate,
+} from './stripe-shipping.js';
 
 /**
  * Stripe's official SDK uses Fetch and WebCrypto in Deno Edge Functions, Node
@@ -229,6 +234,10 @@ export function stripePayments(options: {
               sellbase_checkout_session_id: input.checkout_session_id ?? '',
               sellbase_store_id: input.store_id,
             };
+      const hostedShipping = input.hosted_shipping === undefined
+        ? undefined
+        : stripeHostedShippingParams(input);
+      if (hostedShipping) metadata.sellbase_shipping_mode = 'stripe_hosted';
       const reference = input.live_check_id ?? input.order_id ?? input.checkout_session_id;
       const params: Stripe.Checkout.SessionCreateParams = {
         mode: 'payment',
@@ -240,7 +249,7 @@ export function stripePayments(options: {
         locale: input.locale?.startsWith('es') ? 'es' : 'auto',
         payment_method_types: ['card'],
         line_items: checkoutLineItems(input),
-        ...(input.shipping_amount > 0
+        ...(hostedShipping ?? (input.shipping_amount > 0
           ? {
               shipping_options: [
                 {
@@ -255,7 +264,7 @@ export function stripePayments(options: {
                 },
               ],
             }
-          : {}),
+          : {})),
         metadata,
         payment_intent_data: { metadata, ...(input.email ? { receipt_email: input.email } : {}) },
       };
@@ -383,6 +392,19 @@ export function stripePayments(options: {
           'Reconcile the Checkout Session in Stripe before retrying the event.',
         );
       }
+      if (
+        obj.metadata?.sellbase_shipping_mode === 'stripe_hosted' &&
+        (!obj.metadata.sellbase_checkout_session_id ||
+          !obj.metadata.sellbase_store_id ||
+          obj.metadata.sellbase_payment_kind !== undefined ||
+          obj.metadata.sellbase_order_id !== undefined)
+      ) {
+        throw sellbaseError(
+          'VALIDATION_ERROR',
+          'Stripe hosted shipping is not bound to a cart checkout.',
+          'Reconcile the Checkout Session metadata before retrying the event.',
+        );
+      }
       if (obj.metadata?.sellbase_payment_kind === 'live_check') {
         const id = obj.metadata.sellbase_live_check_id;
         if (id && evt.type === 'checkout.session.completed' && obj.payment_status === 'paid') {
@@ -415,6 +437,12 @@ export function stripePayments(options: {
       }
       const sessionId = obj.metadata?.sellbase_checkout_session_id ?? obj.client_reference_id;
       if (!sessionId) return null; // not a Sellbase checkout
+      const shipping =
+        obj.metadata?.sellbase_shipping_mode === 'stripe_hosted' &&
+        (evt.type === 'checkout.session.async_payment_succeeded' ||
+          (evt.type === 'checkout.session.completed' && obj.payment_status !== 'unpaid'))
+          ? stripeCheckoutShipping(evt)
+          : undefined;
       const paid = {
         type: 'checkout.paid' as const,
         provider_event_id: evt.id,
@@ -425,6 +453,7 @@ export function stripePayments(options: {
         amount: obj.amount_total,
         currency: obj.currency.toUpperCase(),
         raw: { stripe_checkout_session_id: obj.id, payment_status: obj.payment_status },
+        ...(shipping ? { shipping } : {}),
       };
       switch (evt.type) {
         case 'checkout.session.completed':
@@ -457,6 +486,10 @@ export function stripePayments(options: {
         default:
           return null;
       }
+    },
+
+    async retrieveShippingRate(id) {
+      return stripeShippingRate(await stripeResult(client.shippingRates.retrieve(id)), id);
     },
 
     async refund(input) {
