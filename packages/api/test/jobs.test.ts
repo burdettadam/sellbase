@@ -48,7 +48,7 @@ describe('outbox job claims and retries', () => {
       }),
     ).toEqual({ processed: 1, failed: 0, webhooks: { sent: 0, failed: 0 } });
     expect(phases).toContain('notification_delivery');
-    expect(phases.at(-1)).toBe('checkout.reconcile');
+    expect(phases.slice(-2)).toEqual(['checkout.reconcile', 'refund.reconcile']);
     expect(await eventState(eventId)).toEqual({ attempts: 1, last_error: null, processed: true });
     expect(s.emails.map((message) => message.idempotency_key)).toEqual([
       `order_confirmation-${eventId}`,

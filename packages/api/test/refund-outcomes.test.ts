@@ -1,3 +1,4 @@
+import { reconcileRefunds } from '../src/refund-reconciliation.js';
 import {
   API_TOKEN_AUTH_SCHEME,
   DEFAULT_AGENT_SCOPES,
@@ -583,4 +584,779 @@ describe('cancellation recovery after a committed refund', () => {
     expect(fixture.store.payments.refunds).toHaveLength(1);
     expect(await inventory()).toEqual({ on_hand: 1, reserved: 0 });
   });
+});
+
+async function refundEffectCounts(orderId: string) {
+  const [row] = await sql<
+    {
+      amount_refunded: number;
+      events: number;
+      timeline: number;
+      audit: number;
+    }[]
+  >`
+    select o.amount_refunded,
+      (select count(*)::integer from sellbase.events
+        where entity_id = o.id and type = 'refund.created') as events,
+      (select count(*)::integer from sellbase.order_events
+        where order_id = o.id and type = 'refund.created') as timeline,
+      (select count(*)::integer from sellbase.audit_log
+        where entity_id = o.id and action = 'refund.created') as audit
+      from sellbase.orders o where o.id = ${orderId}`;
+  if (!row) throw new Error('Expected refund fixture order');
+  return row;
+}
+
+describe('automatic recovery of a provider-success/local-unknown refund', () => {
+  it.each(['lost response', 'local rollback'] as const)(
+    'recovers one accepted provider refund after %s without another refund POST',
+    async (fault) => {
+      const fixture = await paidOrder();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const adapter = fixture.store.payments.adapter;
+      const originalRefund = adapter.refund.bind(adapter);
+      if (fault === 'lost response') {
+        vi.spyOn(adapter, 'refund').mockImplementationOnce(async (input) => {
+          await originalRefund(input);
+          throw new Error('Injected response loss after provider acceptance');
+        });
+      }
+      let armed = fault === 'local rollback';
+      let rollbackHits = 0;
+      const failingSql = new Proxy(sql, {
+        get(target, property, receiver) {
+          if (property === 'begin') {
+            return (callback: (tx: TransactionSql) => Promise<unknown>) =>
+              target.begin(async (tx) =>
+                callback(
+                  new Proxy(tx, {
+                    apply(transaction, thisArg, args) {
+                      const query = Array.isArray(args[0])
+                        ? args[0].join(' ').replace(/\s+/g, ' ')
+                        : '';
+                      if (armed && query.includes('update sellbase.orders set amount_refunded')) {
+                        armed = false;
+                        rollbackHits++;
+                        throw new Error('Injected local finalization rollback');
+                      }
+                      return Reflect.apply(transaction, thisArg, args) as unknown;
+                    },
+                  }),
+                ),
+              );
+          }
+          return Reflect.get(target, property, receiver) as unknown;
+        },
+      });
+      const firstApi = createApiApp(
+        { ...fixture.store.deps, sql: failingSql },
+        { validateResponses: true, rateLimitPerMinute: 10_000 },
+      );
+      const retryApi = createApiApp(fixture.store.deps, {
+        validateResponses: true,
+        rateLimitPerMinute: 10_000,
+      });
+      const key = crypto.randomUUID();
+      const body = {
+        amount: 5000,
+        reason: 'Unknown-outcome recovery fixture',
+        notify_customer: false,
+        confirm: true,
+      };
+      const request = async (
+        api: ReturnType<typeof createApiApp>,
+        keyValue = key,
+        payload = body,
+      ) => {
+        const response = await api.request(`/sellbase-api/v1/orders/${fixture.id}/refunds`, {
+          method: 'POST',
+          headers: {
+            authorization: `${API_TOKEN_AUTH_SCHEME} ${fixture.token}`,
+            'content-type': 'application/json',
+            'idempotency-key': keyValue,
+          },
+          body: JSON.stringify(payload),
+        });
+        return { status: response.status, body: await response.json() };
+      };
+      expect((await request(firstApi)).status).toBe(500);
+      expect(rollbackHits).toBe(fault === 'local rollback' ? 1 : 0);
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      expect(fixture.store.payments.refundLedger.size).toBe(1);
+      const [pending] = await sql<
+        {
+          id: string;
+          status: string;
+          provider_refund_id: string | null;
+          reconciliation_version: number;
+          notify_customer: boolean;
+          request_key_hash: string;
+          request_body_hash: string;
+        }[]
+      >`
+        select r.id, r.status, r.provider_refund_id, r.reconciliation_version,
+               r.notify_customer, r.request_key_hash, r.request_body_hash
+          from sellbase.refunds r join sellbase.payments p on p.id = r.payment_id
+         where p.order_id = ${fixture.id}`;
+      if (!pending) throw new Error('Expected durable pending refund');
+      expect(pending).toMatchObject({
+        status: 'pending',
+        provider_refund_id: null,
+        reconciliation_version: 1,
+        notify_customer: false,
+      });
+      expect(pending.request_key_hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(pending.request_body_hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(await refundEffectCounts(fixture.id)).toEqual({
+        amount_refunded: 0,
+        events: 0,
+        timeline: 0,
+        audit: 0,
+      });
+      expect((await request(retryApi)).status).toBe(409);
+      expect((await request(retryApi, crypto.randomUUID())).status).toBe(409);
+      const changed = await request(retryApi, key, { ...body, reason: 'Changed request' });
+      expect(changed.status).toBe(409);
+      expect(changed.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      await runJobs(fixture.store.deps, { storeId: fixture.store.storeId });
+      const accepted = fixture.store.payments.refundLedger.get(`refund-${pending.id}`);
+      if (!accepted) throw new Error('Expected independent provider acceptance');
+      const [completed] = await sql`
+        select status, provider_refund_id, request_key_hash, request_body_hash,
+               reconcile_locked_at, reconcile_attempts
+          from sellbase.refunds where id = ${pending.id}`;
+      expect(completed).toMatchObject({
+        status: 'succeeded',
+        provider_refund_id: accepted.result.provider_refund_id,
+        request_key_hash: pending.request_key_hash,
+        request_body_hash: pending.request_body_hash,
+        reconcile_locked_at: null,
+        reconcile_attempts: 1,
+      });
+      expect(await refundEffectCounts(fixture.id)).toEqual({
+        amount_refunded: 5000,
+        events: 1,
+        timeline: 1,
+        audit: 1,
+      });
+      const recovered = await request(retryApi);
+      expect(recovered.status).toBe(200);
+      expect(recovered.body).toMatchObject({
+        amount_refunded: 5000,
+        payment_status: 'partially_refunded',
+      });
+      await runJobs(fixture.store.deps, { storeId: fixture.store.storeId });
+      expect((await request(retryApi)).body).toEqual(recovered.body);
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      expect(fixture.store.payments.refundLedger.size).toBe(1);
+      expect(fixture.store.payments.refundLookups).toHaveLength(1);
+      expect(await refundEffectCounts(fixture.id)).toEqual({
+        amount_refunded: 5000,
+        events: 1,
+        timeline: 1,
+        audit: 1,
+      });
+      const [notices] = await sql<{ n: number }[]>`
+        select count(*)::integer as n from sellbase.notifications
+         where store_id = ${fixture.store.storeId} and template = 'order_refunded'`;
+      expect(notices?.n).toBe(0);
+    },
+  );
+});
+
+it('recovers a cancellation refund without cancelling or restocking until the original request is replayed', async () => {
+  const fixture = await paidOrder();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const originalRefund = fixture.store.payments.adapter.refund.bind(fixture.store.payments.adapter);
+  vi.spyOn(fixture.store.payments.adapter, 'refund').mockImplementationOnce(async (input) => {
+    await originalRefund(input);
+    throw new Error('Injected cancellation refund response loss');
+  });
+  const key = crypto.randomUUID();
+  const original = {
+    reason: 'Cancellation recovery after provider acceptance',
+    refund: true,
+    restock: true,
+    notify_customer: false,
+    confirm: true,
+  };
+  const request = async (body = original) => {
+    const response = await fixture.store.api.request(
+      `/sellbase-api/v1/orders/${fixture.id}/cancel`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `${API_TOKEN_AUTH_SCHEME} ${fixture.token}`,
+          'content-type': 'application/json',
+          'idempotency-key': key,
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  const inventory = async () =>
+    (
+      await sql`
+    select on_hand, reserved from sellbase.inventory_levels where variant_id = ${fixture.variantId}`
+    )[0];
+  const beforeInventory = await inventory();
+  expect((await request()).status).toBe(500);
+  expect(fixture.store.payments.refunds).toHaveLength(1);
+  await runJobs(fixture.store.deps, { storeId: fixture.store.storeId });
+  const recoveredRefund = await fixture.detail();
+  expect(recoveredRefund).toMatchObject({ status: 'open', payment_status: 'refunded' });
+  expect(recoveredRefund.amount_refunded).toBe(recoveredRefund.amount_paid);
+  expect(await inventory()).toEqual(beforeInventory);
+  const [refund] = await sql`
+    select r.status, r.notify_customer from sellbase.refunds r
+    join sellbase.payments p on p.id = r.payment_id where p.order_id = ${fixture.id}`;
+  expect(refund).toMatchObject({ status: 'succeeded', notify_customer: false });
+  expect(
+    await sql`
+    select id from sellbase.events where entity_id = ${fixture.id} and type = 'order.cancelled'`,
+  ).toHaveLength(0);
+  expect(
+    await sql`
+    select id from sellbase.order_events where order_id = ${fixture.id} and type = 'order.cancelled'`,
+  ).toHaveLength(0);
+  const changed = await request({ ...original, restock: false });
+  expect(changed.status).toBe(409);
+  expect(changed.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+  const cancelled = await request();
+  expect(cancelled.status).toBe(200);
+  expect(cancelled.body).toMatchObject({
+    status: 'cancelled',
+    amount_refunded: recoveredRefund.amount_paid,
+  });
+  expect(await inventory()).toEqual({ on_hand: 1, reserved: 0 });
+  expect((await request()).body).toEqual(cancelled.body);
+  expect(fixture.store.payments.refunds).toHaveLength(1);
+  expect(fixture.store.payments.refundLedger.size).toBe(1);
+  expect(fixture.store.payments.refundLookups).toHaveLength(1);
+  expect(await fixture.refundEvents()).toHaveLength(1);
+  expect(
+    await sql`
+    select id from sellbase.events where entity_id = ${fixture.id} and type = 'order.cancelled'`,
+  ).toHaveLength(1);
+  expect(
+    await sql`
+    select id from sellbase.audit_log where entity_id = ${fixture.id} and action = 'order.cancelled'`,
+  ).toHaveLength(1);
+  await runJobs(fixture.store.deps, { storeId: fixture.store.storeId });
+  expect(
+    await sql`
+    select id from sellbase.notifications where store_id = ${fixture.store.storeId}
+      and template in ('order_refunded', 'order_cancelled')`,
+  ).toHaveLength(0);
+});
+
+describe('refund worker eligibility', () => {
+  it.each([
+    {
+      name: 'immediate initial work after a clock regression',
+      clockAhead: true,
+      futureInitial: false,
+      attempts: 0,
+      lease: 'none',
+      legacy: false,
+      eligible: true,
+    },
+    {
+      name: 'explicitly scheduled future initial work',
+      clockAhead: true,
+      futureInitial: true,
+      attempts: 0,
+      lease: 'none',
+      legacy: false,
+      eligible: false,
+    },
+    {
+      name: 'a future retry equal to its creation timestamp',
+      clockAhead: true,
+      futureInitial: false,
+      attempts: 1,
+      lease: 'none',
+      legacy: false,
+      eligible: false,
+    },
+    {
+      name: 'an active lease',
+      clockAhead: false,
+      futureInitial: false,
+      attempts: 0,
+      lease: 'active',
+      legacy: false,
+      eligible: false,
+    },
+    {
+      name: 'an expired lease',
+      clockAhead: false,
+      futureInitial: false,
+      attempts: 1,
+      lease: 'expired',
+      legacy: false,
+      eligible: true,
+    },
+    {
+      name: 'a legacy operation without recovery context',
+      clockAhead: false,
+      futureInitial: false,
+      attempts: 0,
+      lease: 'none',
+      legacy: true,
+      eligible: false,
+    },
+  ])('handles $name', async (testCase) => {
+    const fixture = await paidOrder();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const adapter = fixture.store.payments.adapter;
+    const accept = adapter.refund.bind(adapter);
+    const provider = vi.spyOn(adapter, 'refund').mockImplementationOnce(async (input) => {
+      await accept(input);
+      throw new Error('Injected lost response for eligibility fixture');
+    });
+    const key = crypto.randomUUID();
+    expect((await fixture.refund(key)).status).toBe(500);
+    const [operation] = await sql<{ id: string }[]>`
+      select id from sellbase.refunds
+       where store_id = ${fixture.store.storeId} and order_id = ${fixture.id}
+         and reconciliation_version = 1`;
+    if (!operation) throw new Error('Expected a new bound refund operation');
+
+    const changed = await sql`
+      update sellbase.refunds
+         set reconcile_attempts = ${testCase.attempts},
+             reconcile_locked_at = case
+               when ${testCase.lease} = 'active' then now()
+               when ${testCase.lease} = 'expired' then now() - interval '6 minutes'
+               else null end,
+             created_at = case when ${testCase.clockAhead}
+               then now() + interval '1 hour' else now() end,
+             reconcile_next_attempt_at = case
+               when ${testCase.futureInitial} then now() + interval '2 hours'
+               when ${testCase.clockAhead} then now() + interval '1 hour'
+               else now() - interval '1 minute' end
+       where id = ${operation.id} and store_id = ${fixture.store.storeId}
+         and reconciliation_version = 1 and status = 'pending'
+       returning id`;
+    expect(changed).toHaveLength(1);
+    if (testCase.legacy) {
+      const legacy = await sql`
+        update sellbase.refunds
+           set reconciliation_version = null, provider = null,
+               provider_account_id = null, provider_mode = null,
+               provider_payment_id = null, currency = null, order_id = null,
+               notify_customer = null, actor_type = null
+         where id = ${operation.id} and store_id = ${fixture.store.storeId}
+           and reconciliation_version = 1 and status = 'pending'
+         returning id`;
+      expect(legacy).toHaveLength(1);
+    }
+    const readState = async () => {
+      const [row] = await sql`
+        select status, provider_refund_id, reconciliation_version,
+               reconcile_attempts, reconcile_locked_at::text,
+               reconcile_next_attempt_at::text, reconcile_checked_at::text,
+               reconcile_last_error, created_at::text
+          from sellbase.refunds
+         where id = ${operation.id} and store_id = ${fixture.store.storeId}`;
+      if (!row) throw new Error('Expected the eligibility fixture refund');
+      return row;
+    };
+    const before = await readState();
+    expect(
+      await reconcileRefunds(fixture.store.deps, {
+        storeId: fixture.store.storeId,
+      }),
+    ).toEqual({ resolved: testCase.eligible ? 1 : 0, pending: 0, skipped: 0 });
+
+    const after = await readState();
+    if (testCase.eligible) {
+      expect(after).toMatchObject({
+        status: 'succeeded',
+        reconciliation_version: 1,
+        reconcile_attempts: testCase.attempts + 1,
+        reconcile_locked_at: null,
+      });
+      expect(after.provider_refund_id).toBeTruthy();
+      expect((await fixture.refund(key)).status).toBe(200);
+    } else {
+      expect(after).toEqual(before);
+    }
+    expect(await fixture.detail()).toMatchObject({
+      amount_refunded: testCase.eligible ? 5000 : 0,
+      payment_status: testCase.eligible ? 'partially_refunded' : 'paid',
+    });
+    expect(await fixture.refundEvents()).toHaveLength(testCase.eligible ? 1 : 0);
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+    expect(fixture.store.payments.refundLedger.size).toBe(1);
+    expect(fixture.store.payments.refundLookups).toHaveLength(testCase.eligible ? 1 : 0);
+  });
+});
+
+type RefundRaceFixture = Awaited<ReturnType<typeof paidOrder>>;
+
+function refundBarrier<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function waitForRefundBarrier<T>(
+  reached: Promise<T>,
+  running: Promise<unknown>,
+  label: string,
+): Promise<T> {
+  return Promise.race([
+    reached,
+    running.then(() => {
+      throw new Error(`${label} completed before its barrier`);
+    }),
+  ]);
+}
+
+async function refundRaceState(fixture: RefundRaceFixture) {
+  const rows = await sql<
+    {
+      id: string;
+      status: RefundResult['status'];
+      provider_refund_id: string | null;
+      reconcile_attempts: number;
+      reconcile_locked_at: string | null;
+      reconcile_next_attempt_at: string;
+      reconcile_checked_at: string | null;
+      reconcile_last_error: string | null;
+    }[]
+  >`
+    select id, status, provider_refund_id, reconcile_attempts,
+           reconcile_locked_at::text, reconcile_next_attempt_at::text,
+           reconcile_checked_at::text, reconcile_last_error
+      from sellbase.refunds
+     where store_id = ${fixture.store.storeId} and order_id = ${fixture.id}
+       and reconciliation_version = 1`;
+  expect(rows).toHaveLength(1);
+  const row = rows[0];
+  if (!row) throw new Error('Expected the bound refund claim');
+  return row;
+}
+
+async function expectRefundRaceEffects(fixture: RefundRaceFixture, succeeded: boolean) {
+  const [effects] = await sql<
+    {
+      amount_refunded: number;
+      payment_status: string;
+      refund_rows: number;
+      successful_refunds: number;
+      timeline: number;
+      audit: number;
+      events: number;
+    }[]
+  >`
+    select o.amount_refunded, o.payment_status,
+      (select count(*)::int from sellbase.refunds r
+        join sellbase.payments p on p.id = r.payment_id
+        where r.store_id = ${fixture.store.storeId} and p.order_id = o.id) as refund_rows,
+      (select count(*)::int from sellbase.refunds r
+        join sellbase.payments p on p.id = r.payment_id
+        where r.store_id = ${fixture.store.storeId} and p.order_id = o.id
+          and r.status = 'succeeded') as successful_refunds,
+      (select count(*)::int from sellbase.order_events
+        where store_id = ${fixture.store.storeId} and order_id = o.id
+          and type = 'refund.created') as timeline,
+      (select count(*)::int from sellbase.audit_log
+        where store_id = ${fixture.store.storeId} and entity_id = o.id
+          and entity = 'order' and action = 'refund.created') as audit,
+      (select count(*)::int from sellbase.events
+        where store_id = ${fixture.store.storeId} and entity_id = o.id
+          and entity = 'order' and type = 'refund.created') as events
+      from sellbase.orders o
+     where o.id = ${fixture.id} and o.store_id = ${fixture.store.storeId}`;
+  expect(effects).toEqual({
+    amount_refunded: succeeded ? 5000 : 0,
+    payment_status: succeeded ? 'partially_refunded' : 'paid',
+    refund_rows: 1,
+    successful_refunds: succeeded ? 1 : 0,
+    timeline: succeeded ? 1 : 0,
+    audit: succeeded ? 1 : 0,
+    events: succeeded ? 1 : 0,
+  });
+}
+
+describe('refund reconciliation ownership races', () => {
+  it.each(['succeeded', 'pending'] as const)(
+    'uses the worker outcome when the original provider reply arrives late as %s',
+    async (originalStatus) => {
+      const fixture = await paidOrder(),
+        key = crypto.randomUUID();
+      const adapter = fixture.store.payments.adapter,
+        accept = adapter.refund.bind(adapter);
+      const posted = refundBarrier<RefundResult>(),
+        releaseOriginal = refundBarrier<undefined>();
+      const provider = vi.spyOn(adapter, 'refund').mockImplementationOnce(async (input) => {
+        const result = await accept(input);
+        posted.resolve(result);
+        await releaseOriginal.promise;
+        return { ...result, status: originalStatus };
+      });
+      const original = fixture.refund(key);
+      try {
+        const accepted = await waitForRefundBarrier(posted.promise, original, 'Original refund');
+        expect(
+          await reconcileRefunds(fixture.store.deps, { storeId: fixture.store.storeId }),
+        ).toEqual({ resolved: 1, pending: 0, skipped: 0 });
+        const committed = await refundRaceState(fixture);
+        expect(committed).toMatchObject({
+          status: 'succeeded',
+          provider_refund_id: accepted.provider_refund_id,
+          reconcile_attempts: 1,
+          reconcile_locked_at: null,
+        });
+        await expectRefundRaceEffects(fixture, true);
+        releaseOriginal.resolve(undefined);
+        const response = await original;
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({ amount_refunded: 5000 });
+        // A late original reply cannot downgrade a committed outcome or retry metadata.
+        expect(await refundRaceState(fixture)).toEqual(committed);
+        await expectRefundRaceEffects(fixture, true);
+        expect((await fixture.refund(key)).status).toBe(200);
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(fixture.store.payments.refunds).toHaveLength(1);
+        expect(fixture.store.payments.refundLookups).toHaveLength(1);
+      } finally {
+        releaseOriginal.resolve(undefined);
+        await Promise.allSettled([original]);
+      }
+    },
+  );
+
+  it('preserves an active worker lease when the original response reports pending', async () => {
+    const fixture = await paidOrder(),
+      key = crypto.randomUUID();
+    const adapter = fixture.store.payments.adapter,
+      accept = adapter.refund.bind(adapter);
+    const lookup = adapter.lookupRefund;
+    if (!lookup) throw new Error('Expected the recoverable fake adapter');
+    const posted = refundBarrier<RefundResult>(),
+      releaseOriginal = refundBarrier<undefined>();
+    const lookupEntered = refundBarrier<undefined>(),
+      releaseLookup = refundBarrier<undefined>();
+    const provider = vi.spyOn(adapter, 'refund').mockImplementationOnce(async (input) => {
+      const result = await accept(input);
+      posted.resolve(result);
+      await releaseOriginal.promise;
+      return { ...result, status: 'pending' };
+    });
+    const lookupSpy = vi.spyOn(adapter, 'lookupRefund').mockImplementationOnce(async (input) => {
+      const result = await lookup.call(adapter, input);
+      if (!result) throw new Error('Expected the accepted provider refund');
+      lookupEntered.resolve(undefined);
+      await releaseLookup.promise;
+      return result;
+    });
+    const active: Promise<unknown>[] = [],
+      original = fixture.refund(key);
+    active.push(original);
+    try {
+      const accepted = await waitForRefundBarrier(posted.promise, original, 'Original refund');
+      const worker = reconcileRefunds(fixture.store.deps, { storeId: fixture.store.storeId });
+      active.push(worker);
+      await waitForRefundBarrier(lookupEntered.promise, worker, 'Refund worker');
+      const leased = await refundRaceState(fixture);
+      expect(leased.reconcile_attempts).toBe(1);
+      expect(leased.reconcile_locked_at).not.toBeNull();
+      releaseOriginal.resolve(undefined);
+      expect((await original).status).toBe(409);
+      expect(await refundRaceState(fixture)).toMatchObject({
+        status: 'pending',
+        provider_refund_id: accepted.provider_refund_id,
+        reconcile_attempts: leased.reconcile_attempts,
+        reconcile_locked_at: leased.reconcile_locked_at,
+        reconcile_next_attempt_at: leased.reconcile_next_attempt_at,
+      });
+      await expectRefundRaceEffects(fixture, false);
+      expect(
+        await reconcileRefunds(fixture.store.deps, { storeId: fixture.store.storeId }),
+      ).toEqual({ resolved: 0, pending: 0, skipped: 0 });
+      expect(lookupSpy).toHaveBeenCalledTimes(1);
+      releaseLookup.resolve(undefined);
+      expect(await worker).toEqual({ resolved: 1, pending: 0, skipped: 0 });
+      expect(await refundRaceState(fixture)).toMatchObject({
+        status: 'succeeded',
+        reconcile_attempts: 1,
+        reconcile_locked_at: null,
+      });
+      await expectRefundRaceEffects(fixture, true);
+      expect((await fixture.refund(key)).status).toBe(200);
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(fixture.store.payments.refunds).toHaveLength(1);
+      expect(fixture.store.payments.refundLookups).toHaveLength(1);
+    } finally {
+      releaseOriginal.resolve(undefined);
+      releaseLookup.resolve(undefined);
+      await Promise.allSettled(active);
+    }
+  });
+
+  it.each(['success', 'defer'] as const)(
+    'fences a stale worker %s after an expired lease is reclaimed',
+    async (staleOutcome) => {
+      const fixture = await paidOrder(),
+        key = crypto.randomUUID();
+      const adapter = fixture.store.payments.adapter,
+        accept = adapter.refund.bind(adapter);
+      const lookup = adapter.lookupRefund;
+      if (!lookup) throw new Error('Expected the recoverable fake adapter');
+      const provider = vi.spyOn(adapter, 'refund').mockImplementationOnce(async (input) => ({
+        ...(await accept(input)),
+        status: 'pending',
+      }));
+      expect((await fixture.refund(key)).status).toBe(409);
+      const pending = await refundRaceState(fixture);
+      const due = await sql`
+        update sellbase.refunds set reconcile_next_attempt_at = now() - interval '1 second'
+         where id = ${pending.id} and store_id = ${fixture.store.storeId}
+           and reconciliation_version = 1 and status = 'pending'
+           and reconcile_attempts = 0 and reconcile_locked_at is null returning id`;
+      expect(due).toHaveLength(1);
+      const firstEntered = refundBarrier<undefined>(),
+        secondEntered = refundBarrier<undefined>();
+      const releaseFirst = refundBarrier<undefined>(),
+        releaseSecond = refundBarrier<undefined>();
+      const lookupSpy = vi
+        .spyOn(adapter, 'lookupRefund')
+        .mockImplementationOnce(async (input) => {
+          const result = await lookup.call(adapter, input);
+          if (!result) throw new Error('Expected the accepted provider refund');
+          firstEntered.resolve(undefined);
+          await releaseFirst.promise;
+          if (staleOutcome === 'defer') throw new Error('Injected stale lookup failure');
+          return result;
+        })
+        .mockImplementationOnce(async (input) => {
+          const result = await lookup.call(adapter, input);
+          if (!result) throw new Error('Expected the accepted provider refund');
+          secondEntered.resolve(undefined);
+          await releaseSecond.promise;
+          return result;
+        });
+      const active: Promise<unknown>[] = [];
+      try {
+        const first = reconcileRefunds(fixture.store.deps, { storeId: fixture.store.storeId });
+        active.push(first);
+        await waitForRefundBarrier(firstEntered.promise, first, 'First refund worker');
+        const leased = await refundRaceState(fixture);
+        expect(leased.reconcile_attempts).toBe(1);
+        expect(leased.reconcile_locked_at).not.toBeNull();
+        // Expire only the observed lease; text equality preserves PostgreSQL precision.
+        const expired = await sql`
+          update sellbase.refunds set reconcile_locked_at = now() - interval '6 minutes'
+           where id = ${leased.id} and store_id = ${fixture.store.storeId}
+             and reconciliation_version = 1 and status = 'pending'
+             and reconcile_attempts = ${leased.reconcile_attempts}
+             and reconcile_locked_at::text = ${leased.reconcile_locked_at}
+           returning id`;
+        expect(expired).toHaveLength(1);
+        const second = reconcileRefunds(fixture.store.deps, { storeId: fixture.store.storeId });
+        active.push(second);
+        await waitForRefundBarrier(secondEntered.promise, second, 'Second refund worker');
+        const replacement = await refundRaceState(fixture);
+        expect(replacement.reconcile_attempts).toBe(2);
+        expect(replacement.reconcile_locked_at).not.toBeNull();
+        // The stale owner must not alter the replacement's still-pending claim.
+        releaseFirst.resolve(undefined);
+        expect(await first).toEqual({ resolved: 0, pending: 0, skipped: 1 });
+        expect(await refundRaceState(fixture)).toEqual(replacement);
+        await expectRefundRaceEffects(fixture, false);
+        releaseSecond.resolve(undefined);
+        expect(await second).toEqual({ resolved: 1, pending: 0, skipped: 0 });
+        expect(await refundRaceState(fixture)).toMatchObject({
+          status: 'succeeded',
+          reconcile_attempts: 2,
+          reconcile_locked_at: null,
+        });
+        await expectRefundRaceEffects(fixture, true);
+        expect((await fixture.refund(key)).status).toBe(200);
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(fixture.store.payments.refunds).toHaveLength(1);
+        expect(lookupSpy).toHaveBeenCalledTimes(2);
+        expect(fixture.store.payments.refundLookups).toHaveLength(2);
+      } finally {
+        releaseFirst.resolve(undefined);
+        releaseSecond.resolve(undefined);
+        await Promise.allSettled(active);
+      }
+    },
+  );
+});
+
+it('keeps one financial outcome when the original succeeds before a blocked worker returns', async () => {
+  const fixture = await paidOrder(),
+    key = crypto.randomUUID();
+  const adapter = fixture.store.payments.adapter,
+    accept = adapter.refund.bind(adapter);
+  const lookup = adapter.lookupRefund;
+  if (!lookup) throw new Error('Expected the recoverable fake adapter');
+  const posted = refundBarrier<RefundResult>(),
+    releaseOriginal = refundBarrier<undefined>();
+  const lookupEntered = refundBarrier<undefined>(),
+    releaseLookup = refundBarrier<undefined>();
+  const provider = vi.spyOn(adapter, 'refund').mockImplementationOnce(async (input) => {
+    const result = await accept(input);
+    posted.resolve(result);
+    await releaseOriginal.promise;
+    return result;
+  });
+  const lookupSpy = vi.spyOn(adapter, 'lookupRefund').mockImplementationOnce(async (input) => {
+    const result = await lookup.call(adapter, input);
+    if (!result) throw new Error('Expected the accepted provider refund');
+    lookupEntered.resolve(undefined);
+    await releaseLookup.promise;
+    return result;
+  });
+  const active: Promise<unknown>[] = [],
+    original = fixture.refund(key);
+  active.push(original);
+  try {
+    const accepted = await waitForRefundBarrier(posted.promise, original, 'Original refund');
+    const worker = reconcileRefunds(fixture.store.deps, { storeId: fixture.store.storeId });
+    active.push(worker);
+    await waitForRefundBarrier(lookupEntered.promise, worker, 'Refund worker');
+    const leased = await refundRaceState(fixture);
+    expect(leased).toMatchObject({ status: 'pending', reconcile_attempts: 1 });
+    expect(leased.reconcile_locked_at).not.toBeNull();
+    await expectRefundRaceEffects(fixture, false);
+    // The original request commits while the worker still holds its provider read.
+    releaseOriginal.resolve(undefined);
+    const response = await original;
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ amount_refunded: 5000 });
+    const committed = await refundRaceState(fixture);
+    expect(committed).toMatchObject({
+      status: 'succeeded',
+      provider_refund_id: accepted.provider_refund_id,
+      reconcile_attempts: 1,
+      reconcile_locked_at: null,
+    });
+    await expectRefundRaceEffects(fixture, true);
+    // The late worker observes the terminal outcome without applying it again.
+    releaseLookup.resolve(undefined);
+    expect(await worker).toEqual({ resolved: 0, pending: 0, skipped: 1 });
+    expect(await refundRaceState(fixture)).toEqual(committed);
+    await expectRefundRaceEffects(fixture, true);
+    expect((await fixture.refund(key)).status).toBe(200);
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(fixture.store.payments.refunds).toHaveLength(1);
+    expect(lookupSpy).toHaveBeenCalledTimes(1);
+    expect(fixture.store.payments.refundLookups).toHaveLength(1);
+  } finally {
+    releaseOriginal.resolve(undefined);
+    releaseLookup.resolve(undefined);
+    await Promise.allSettled(active);
+  }
 });

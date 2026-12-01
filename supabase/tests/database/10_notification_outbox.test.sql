@@ -59,6 +59,10 @@ update sellbase.webhook_deliveries set status = 'failed' where status = 'pending
 update sellbase.checkout_sessions set provider_status = 'complete'
  where provider = 'stripe' and status = 'open';
 update sellbase.notification_outbox set locked_at = now(), next_attempt_at = now() + interval '1 day';
+update sellbase.refunds
+   set reconcile_locked_at = now(),
+       reconcile_next_attempt_at = now() + interval '1 day'
+ where reconciliation_version = 1 and status = 'pending';
 delete from vault.secrets where name in ('sellbase_jobs_url', 'sellbase_jobs_key');
 
 insert into sellbase.stores (id, name, slug, default_currency, country) values

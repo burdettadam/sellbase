@@ -48,7 +48,7 @@ describe('API token authorization scheme', () => {
       });
       expect(res.status).toBe(200);
       expect(res.body.checks).toContainEqual(
-        expect.objectContaining({ id: 'schema', status: 'ok', message: 'Schema 0016.' }),
+        expect.objectContaining({ id: 'schema', status: 'ok', message: 'Schema 0017.' }),
       );
       expect(payments).not.toHaveBeenCalled();
       expect(notify).not.toHaveBeenCalled();

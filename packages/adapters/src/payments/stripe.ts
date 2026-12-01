@@ -6,6 +6,8 @@ import {
   type PaymentMethod,
   type PaymentsAdapter,
   type ProviderEvent,
+  type RefundOperation,
+  type RefundResult,
 } from '@sellbase/core';
 import Stripe from 'stripe';
 import { z } from 'zod';
@@ -190,6 +192,118 @@ const checkoutStateSchema = z.object({
   metadata: z.record(z.string(), z.string()),
 });
 
+const REFUND_TIMEOUT_MS = 5_000;
+const REFUND_MAX_PAGES = 5;
+const REFUND_PAGE_SIZE = 100;
+
+const paymentIdSchema = z.string().regex(/^pi_[A-Za-z0-9]+$/);
+const refundIdSchema = z.string().regex(/^re_[A-Za-z0-9]+$/);
+const accountIdSchema = z.string().regex(/^acct_[A-Za-z0-9]+$/);
+const moneySchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
+const refundOperationSchema = z.object({
+  refund_id: z.string().uuid(),
+  store_id: z.string().uuid(),
+  order_id: z.string().uuid(),
+  provider_payment_id: paymentIdSchema,
+  amount: moneySchema.refine((value) => value > 0),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  provider_account_id: accountIdSchema,
+  provider_mode: z.enum(['test', 'live']),
+});
+
+const stripeRefundSchema = z.object({
+  id: refundIdSchema,
+  object: z.literal('refund'),
+  payment_intent: paymentIdSchema.nullable(),
+  amount: moneySchema.refine((value) => value > 0),
+  currency: z.string().regex(/^[a-z]{3}$/),
+  metadata: z.record(z.string(), z.string()).nullable(),
+  status: z.enum(['pending', 'requires_action', 'succeeded', 'failed', 'canceled']).nullable(),
+});
+
+const stripeRefundListSchema = z.object({
+  object: z.literal('list'),
+  url: z.literal('/v1/refunds'),
+  has_more: z.boolean(),
+  data: z.array(stripeRefundSchema).max(REFUND_PAGE_SIZE),
+});
+
+const refundPaymentSchema = z.object({
+  id: paymentIdSchema,
+  object: z.literal('payment_intent'),
+  livemode: z.boolean(),
+  currency: z.string().regex(/^[a-z]{3}$/),
+  amount_received: moneySchema,
+});
+
+function refundMetadata(operation: RefundOperation) {
+  return {
+    sellbase_refund_version: '1',
+    sellbase_refund_id: operation.refund_id,
+    sellbase_store_id: operation.store_id,
+    sellbase_order_id: operation.order_id,
+  };
+}
+
+function checkedRefund(value: unknown, operation: RefundOperation) {
+  const refund = stripeRefundSchema.parse(value);
+  if (
+    refund.payment_intent !== operation.provider_payment_id ||
+    refund.amount !== operation.amount ||
+    refund.currency !== operation.currency.toLowerCase() ||
+    !Object.entries(refundMetadata(operation)).every(
+      ([key, expected]) => refund.metadata?.[key] === expected,
+    )
+  )
+    throw new Error('Stripe refund does not match its durable operation.');
+  return refund;
+}
+
+function refundResult(refund: { id: string; status: string | null }): RefundResult {
+  return {
+    provider_refund_id: refund.id,
+    status:
+      refund.status === 'succeeded'
+        ? 'succeeded'
+        : refund.status === 'failed' || refund.status === 'canceled'
+          ? 'failed'
+          : 'pending',
+  };
+}
+
+/** One deadline covers requests and bodies, including a transport that ignores abort. */
+async function refundBudget<T>(
+  parent: AbortSignal | undefined,
+  action: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error('Stripe refund deadline or cancellation.'));
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+  });
+  const timer = setTimeout(cancel, REFUND_TIMEOUT_MS);
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener('abort', cancel, { once: true });
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(() => {
+        controller.signal.throwIfAborted();
+        return action(controller.signal);
+      }),
+      aborted,
+    ]);
+    controller.signal.throwIfAborted();
+    return result;
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener('abort', cancel);
+    if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+  }
+}
+
 const isTestKey = (key: string) => /^(sk|rk)_test_/.test(key);
 
 export function stripePayments(options: {
@@ -197,12 +311,19 @@ export function stripePayments(options: {
   fetch?: typeof fetch;
   now?: () => Date;
 }): PaymentsAdapter {
+  const secretKey = options.secretKey;
+  const credentialMode = /^(?:sk|rk)_test_/.test(secretKey)
+    ? 'test'
+    : /^(?:sk|rk)_live_/.test(secretKey)
+      ? 'live'
+      : null;
+  let verifiedAccountId: string | null = null;
   const doFetch = options.fetch ?? fetch;
   const now = options.now ?? (() => new Date());
 
   function createClient(signal?: AbortSignal) {
     // The SDK has a per-request timeout but no AbortSignal request option. Only
-    // expiry and paginated discount reads share an aggregate budget across calls.
+    // expiry, refund recovery and discount reads share aggregate budgets across calls.
     const transport: typeof fetch = signal
       ? (url, init) => {
           signal.throwIfAborted();
@@ -212,7 +333,7 @@ export function stripePayments(options: {
           });
         }
       : doFetch;
-    return new Stripe(options.secretKey, {
+    return new Stripe(secretKey, {
       // SDK types describe its latest API version; the wire contract stays pinned.
       apiVersion: STRIPE_API_VERSION as Stripe.LatestApiVersion,
       httpClient: Stripe.createFetchHttpClient(transport),
@@ -573,32 +694,131 @@ export function stripePayments(options: {
     },
 
     async refund(input) {
-      const refund = await stripeResult(
-        client.refunds.create(
-          {
-            payment_intent: input.provider_payment_id,
-            amount: input.amount,
-            metadata: {
-              reason: input.reason,
-              ...(input.refund_id !== undefined ? { sellbase_refund_id: input.refund_id } : {}),
-              ...(input.store_id !== undefined ? { sellbase_store_id: input.store_id } : {}),
-              ...(input.notify_customer !== undefined
-                ? { sellbase_notify_customer: String(input.notify_customer) }
-                : {}),
-            },
-          },
-          { idempotencyKey: input.idempotency_key },
-        ),
-      );
-      return {
-        provider_refund_id: refund.id,
-        status:
-          refund.status === 'succeeded'
-            ? 'succeeded'
-            : refund.status === 'failed' || refund.status === 'canceled'
-              ? 'failed'
-              : 'pending',
+      const operation =
+        input.operation === undefined ? null : refundOperationSchema.parse(input.operation);
+      const paymentId = input.provider_payment_id;
+      const amount = input.amount;
+      const reason = input.reason;
+      const idempotencyKey = input.idempotency_key;
+      if (
+        operation &&
+        (operation.provider_payment_id !== paymentId ||
+          operation.amount !== amount ||
+          operation.provider_mode !== credentialMode ||
+          operation.provider_account_id !== verifiedAccountId ||
+          idempotencyKey !== `refund-${operation.refund_id}` ||
+          (input.refund_id !== undefined && input.refund_id !== operation.refund_id) ||
+          (input.store_id !== undefined && input.store_id !== operation.store_id))
+      ) {
+        throw sellbaseError(
+          'VALIDATION_ERROR',
+          'The refund operation does not match its verified payment context.',
+          'Keep the existing operation and reconcile it before another refund.',
+        );
+      }
+      const params: Stripe.RefundCreateParams = {
+        payment_intent: paymentId,
+        amount,
+        metadata: {
+          reason,
+          ...(input.refund_id !== undefined ? { sellbase_refund_id: input.refund_id } : {}),
+          ...(input.store_id !== undefined ? { sellbase_store_id: input.store_id } : {}),
+          ...(input.notify_customer !== undefined
+            ? { sellbase_notify_customer: String(input.notify_customer) }
+            : {}),
+          ...(operation ? refundMetadata(operation) : {}),
+        },
       };
+      const create = (signal?: AbortSignal) =>
+        stripeResult(
+          (signal ? createClient(signal) : client).refunds.create(params, { idempotencyKey }),
+        );
+      const response = operation ? await refundBudget(undefined, create) : await create();
+      return refundResult(operation ? checkedRefund(response, operation) : response);
+    },
+
+    async lookupRefund(input) {
+      try {
+        // Parsing copies the operation so caller mutation cannot retarget lookup.
+        const operation = refundOperationSchema.parse(input);
+        const providerRefundId =
+          input.provider_refund_id == null ? null : refundIdSchema.parse(input.provider_refund_id);
+        const parentSignal = input.signal;
+        if (operation.provider_mode !== credentialMode) {
+          throw new Error('Stripe credentials do not match the refund mode.');
+        }
+        return await refundBudget(parentSignal, async (signal) => {
+          const read = createClient(signal);
+          const account = z
+            .object({ id: accountIdSchema })
+            .parse(await stripeResult(read.accounts.retrieve(null)));
+          if (account.id !== operation.provider_account_id) {
+            throw new Error('Stripe account does not match the refund operation.');
+          }
+          const payment = refundPaymentSchema.parse(
+            await stripeResult(read.paymentIntents.retrieve(operation.provider_payment_id)),
+          );
+          if (
+            payment.id !== operation.provider_payment_id ||
+            payment.livemode !== (operation.provider_mode === 'live') ||
+            payment.currency !== operation.currency.toLowerCase() ||
+            payment.amount_received < operation.amount
+          )
+            throw new Error('Stripe payment does not match the refund operation.');
+          if (providerRefundId) {
+            const found = checkedRefund(
+              await stripeResult(read.refunds.retrieve(providerRefundId)),
+              operation,
+            );
+            if (found.id !== providerRefundId)
+              throw new Error('Stripe returned a different refund.');
+            return refundResult(found);
+          }
+          let cursor: string | undefined;
+          let match: z.infer<typeof stripeRefundSchema> | null = null;
+          const seen = new Set<string>();
+          for (let pageNumber = 0; pageNumber < REFUND_MAX_PAGES; pageNumber += 1) {
+            const page = stripeRefundListSchema.parse(
+              await stripeResult(
+                read.refunds.list({
+                  payment_intent: operation.provider_payment_id,
+                  limit: REFUND_PAGE_SIZE,
+                  ...(cursor ? { starting_after: cursor } : {}),
+                }),
+              ),
+            );
+            for (const candidate of page.data) {
+              if (seen.has(candidate.id))
+                throw new Error('Stripe refund pagination repeated an ID.');
+              seen.add(candidate.id);
+              if (
+                candidate.payment_intent !== operation.provider_payment_id ||
+                candidate.currency !== operation.currency.toLowerCase()
+              ) {
+                throw new Error('Stripe refund list does not match its payment filter.');
+              }
+              if (candidate.metadata?.sellbase_refund_id === operation.refund_id) {
+                const checked = checkedRefund(candidate, operation);
+                if (match) throw new Error('More than one Stripe refund claims this operation.');
+                match = checked;
+              }
+            }
+            // A first match is insufficient while another page can contain a duplicate.
+            if (!page.has_more) return match ? refundResult(match) : null;
+            const last = page.data.at(-1);
+            if (!last || last.id === cursor)
+              throw new Error('Stripe refund pagination cannot advance.');
+            cursor = last.id;
+          }
+          throw new Error('Stripe refund pagination is incomplete.');
+        });
+      } catch {
+        throw sellbaseError(
+          'INTERNAL_ERROR',
+          'The Stripe refund outcome could not be confirmed.',
+          'Keep the pending operation and retry read-only reconciliation later.',
+        );
+      }
     },
 
     async retrieveRefund(id) {
@@ -608,7 +828,7 @@ export function stripePayments(options: {
     },
 
     async sandboxCharge(input) {
-      if (!isTestKey(options.secretKey)) {
+      if (!isTestKey(secretKey)) {
         throw sellbaseError(
           'FORBIDDEN',
           'Test purchases only run with Stripe test keys.',
@@ -646,11 +866,15 @@ export function stripePayments(options: {
     },
 
     mode() {
-      return isTestKey(options.secretKey) ? 'test' : 'live';
+      return isTestKey(secretKey) ? 'test' : 'live';
     },
 
-    async account(): Promise<PaymentAccount> {
-      const a = await stripeResult(client.accounts.retrieve(null));
+    async account({ signal }: { signal?: AbortSignal } = {}): Promise<PaymentAccount> {
+      const a = await stripeResult(
+        (signal ? createClient(signal) : client).accounts.retrieve(null),
+      );
+      signal?.throwIfAborted();
+      const id = accountIdSchema.parse(a.id);
       if (!a.country || !a.default_currency) {
         throw sellbaseError(
           'INTERNAL_ERROR',
@@ -659,16 +883,18 @@ export function stripePayments(options: {
           { provider_account_id: a.id },
         );
       }
-      return {
-        id: a.id,
+      const account: PaymentAccount = {
+        id,
         name: a.business_profile?.name ?? a.settings?.dashboard?.display_name ?? null,
         country: a.country,
         default_currency: a.default_currency.toUpperCase(),
-        mode: isTestKey(options.secretKey) ? 'test' : 'live',
+        mode: isTestKey(secretKey) ? 'test' : 'live',
         charges_enabled: a.charges_enabled,
         payouts_enabled: a.payouts_enabled,
         details_submitted: a.details_submitted,
       };
+      verifiedAccountId = id;
+      return account;
     },
 
     async ensureWebhook(url, { haveSecret }) {

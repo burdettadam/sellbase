@@ -1,4 +1,10 @@
-import { formatMoney, routes, sellbaseError } from '@sellbase/core';
+import {
+  formatMoney,
+  routes,
+  sellbaseError,
+  type RefundOperation,
+  type RefundResult,
+} from '@sellbase/core';
 import type { Hono } from 'hono';
 import type { Sql, TransactionSql } from 'postgres';
 import { actorRef, authorize, sha256Hex, type Actor } from '../auth.js';
@@ -8,7 +14,7 @@ import { refreshOrderStatus } from '../fulfillment.js';
 import { register, type AppOptions, type RequestIdentity } from '../http.js';
 import { kickJobs } from '../jobs.js';
 import { loadOrderDetail } from './orders.js';
-import { applyRefundState } from '../refund-provider-events.js';
+import { refundProviderContext, settleRefund } from '../refund-reconciliation.js';
 
 interface OrderRow {
   id: string;
@@ -138,10 +144,11 @@ export async function refundOrder(
       'Connect Stripe before refunding: POST /integrations/stripe/connect.',
     );
   }
-
+  const provider = payments.id;
+  // Outside SQL; the same immutable adapter instance issues the original POST.
+  const context = await refundProviderContext(payments);
   const prepared = await sql.begin(async (tx) => {
     const order = await lockOrder(tx, storeId, orderId);
-    // A competing request may have completed after the preliminary read.
     const replayed = await replayRefund(tx, storeId, orderId, request);
     if (replayed !== undefined) return { kind: 'replayed' as const, value: replayed };
     const [pending] = await tx<{ id: string }[]>`
@@ -173,22 +180,38 @@ export async function refundOrder(
         { refundable },
       );
     }
-    const [payment] = await tx<{ id: string; provider_payment_id: string; refundable: number }[]>`
-      select p.id, p.provider_payment_id,
+    const [payment] = await tx<
+      {
+        id: string;
+        provider: string;
+        provider_payment_id: string;
+        currency: string;
+        refundable: number;
+      }[]
+    >`
+      select p.id, p.provider, p.provider_payment_id, p.currency::text as currency,
              greatest(p.amount - coalesce(sum(r.amount), 0), 0)::bigint as refundable
         from sellbase.payments p
         left join sellbase.refunds r on r.payment_id = p.id and r.status = 'succeeded'
-       where p.order_id = ${order.id} and p.status = 'succeeded' and p.provider_payment_id is not null
+       where p.order_id = ${order.id} and p.store_id = ${storeId}
+         and p.provider = ${provider} and p.status = 'succeeded'
+         and p.provider_payment_id is not null
        group by p.id, p.provider_payment_id, p.amount
        order by refundable desc, p.id limit 1`;
-    if (!payment)
+    if (!payment) {
       throw sellbaseError(
         'VALIDATION_ERROR',
         'This order has no provider payment to refund.',
         'Refund it outside Sellbase and add a note.',
       );
-    // One durable claim protects one provider request. Do not send an order-wide
-    // amount against a smaller charge or introduce an untracked multi-call refund.
+    }
+    if (payment.provider !== provider || payment.currency !== order.currency) {
+      throw sellbaseError(
+        'VALIDATION_ERROR',
+        'The payment does not match this refund provider and currency.',
+        'Reconcile the order payment before requesting a refund.',
+      );
+    }
     if (value > payment.refundable) {
       throw sellbaseError(
         'VALIDATION_ERROR',
@@ -199,92 +222,77 @@ export async function refundOrder(
         { requested_amount: value, refundable, max_payment_refundable: payment.refundable },
       );
     }
-    const { actor_id } = actorRef(actor);
-    const [row] = await tx<{ id: string }[]>`
-      insert into sellbase.refunds
-        (store_id, payment_id, amount, reason, status, created_by, request_key_hash, request_body_hash)
-      values (${storeId}, ${payment.id}, ${value}, ${reason}, 'pending', ${actor_id},
-              ${request?.keyHash ?? null}, ${request?.bodyHash ?? null}) returning id`;
-    return {
-      kind: 'new' as const,
-      order,
-      value,
-      refundId: row?.id ?? '',
-      providerPaymentId: payment.provider_payment_id,
+    const refundId = crypto.randomUUID();
+    const { actor_type, actor_id } = actorRef(actor);
+    const operation: RefundOperation = {
+      refund_id: refundId,
+      store_id: storeId,
+      order_id: orderId,
+      provider_payment_id: payment.provider_payment_id,
+      amount: value,
+      currency: order.currency,
+      ...context,
     };
+    await tx`
+      insert into sellbase.refunds
+        (id, store_id, payment_id, amount, reason, status, created_by,
+         request_key_hash, request_body_hash, reconciliation_version,
+         provider, provider_account_id, provider_mode, provider_payment_id,
+         currency, order_id, notify_customer, actor_type)
+      values
+        (${refundId}, ${storeId}, ${payment.id}, ${value}, ${reason}, 'pending', ${actor_id},
+         ${request?.keyHash ?? null}, ${request?.bodyHash ?? null}, 1,
+         ${provider}, ${context.provider_account_id}, ${context.provider_mode},
+         ${payment.provider_payment_id}, ${order.currency}, ${orderId}, ${notify}, ${actor_type})`;
+    return { kind: 'new' as const, operation };
   });
   if (prepared.kind === 'replayed') return prepared.value;
-
-  let result;
+  let result: RefundResult;
   try {
     result = await payments.refund({
-      provider_payment_id: prepared.providerPaymentId,
-      amount: prepared.value,
+      provider_payment_id: prepared.operation.provider_payment_id,
+      amount: prepared.operation.amount,
       reason,
-      idempotency_key: `refund-${prepared.refundId}`,
-      refund_id: prepared.refundId,
+      idempotency_key: `refund-${prepared.operation.refund_id}`,
+      operation: prepared.operation,
+      refund_id: prepared.operation.refund_id,
       store_id: storeId,
       notify_customer: notify,
     });
   } catch {
-    // The provider may have accepted the refund before its response was lost.
-    // Keep the durable pending row and do not expose provider errors or payloads.
     throw sellbaseError(
       'INTERNAL_ERROR',
       'The refund outcome could not be confirmed.',
       'Reconcile this refund with the payment provider before requesting another refund.',
-      { refund_id: prepared.refundId },
+      { refund_id: prepared.operation.refund_id },
     );
   }
-
-  const finalStatus = await sql.begin(async (tx) => {
-    const order = await lockOrder(tx, storeId, orderId);
-    const [refund] = await tx<
-      {
-        id: string;
-        amount: number;
-        reason: string;
-        status: 'pending' | 'succeeded' | 'failed';
-        provider_refund_id: string | null;
-      }[]
-    >`
-      select id, amount, reason, status, provider_refund_id from sellbase.refunds
-       where id = ${prepared.refundId} and store_id = ${storeId} for update`;
-    if (!refund) throw new Error('The durable refund claim is missing');
-    if (refund.provider_refund_id) {
-      if (refund.provider_refund_id !== result.provider_refund_id) {
-        throw sellbaseError(
-          'INVALID_TRANSITION',
-          'The refund is already bound to a different provider outcome.',
-          'Reconcile the provider refund identity before retrying.',
-          { refund_id: prepared.refundId },
-        );
-      }
-      // A verified webhook can commit before this older create response arrives.
-      // Preserve its state, including a later failure, and never count it twice.
-      return refund.status;
-    }
-    const { actor_type, actor_id } = actorRef(actor);
-    await applyRefundState(tx, order, refund, result, { actor_type, actor_id, notify });
-    return result.status;
-  });
-  if (finalStatus === 'failed') {
+  const settled = await settleRefund(deps, { provider, operation: prepared.operation, result });
+  if (!settled) {
+    throw sellbaseError(
+      'INTERNAL_ERROR',
+      'The refund outcome could not be confirmed.',
+      'Keep the original refund claim and retry its recovery.',
+      { refund_id: prepared.operation.refund_id },
+    );
+  }
+  if (settled.status === 'failed') {
     throw sellbaseError(
       'VALIDATION_ERROR',
       'The payment provider rejected the refund.',
       'Check the payment in the provider dashboard before trying again.',
-      { refund_id: prepared.refundId },
+      { refund_id: prepared.operation.refund_id },
     );
   }
-  if (finalStatus === 'pending') {
+  if (settled.status === 'pending') {
     throw sellbaseError(
       'INVALID_TRANSITION',
       'The payment provider is still processing this refund.',
       'Reconcile this refund with the payment provider before requesting another refund.',
-      { refund_id: prepared.refundId },
+      { refund_id: prepared.operation.refund_id },
     );
   }
-  return prepared.value;
+  return settled.amount;
 }
 
 /**

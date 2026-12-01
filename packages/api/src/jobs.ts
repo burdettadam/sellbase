@@ -9,6 +9,7 @@ import type { NotifyAdapter, NotifyMessage } from '@sellbase/core';
 import type { TransactionSql } from 'postgres';
 import type { Deps } from './deps.js';
 import { reconcileCheckoutExpirations } from './checkout-lifecycle.js';
+import { reconcileRefunds } from './refund-reconciliation.js';
 import {
   bookingEmail,
   fulfillDigital,
@@ -104,6 +105,8 @@ export async function runJobs(
   // Fulfillment and notifications must not wait behind a slow payment provider.
   phase('checkout.reconcile');
   await reconcileCheckoutExpirations(deps, options);
+  phase('refund.reconcile');
+  await reconcileRefunds(deps, options);
   return { ...summary, webhooks: hooks };
 }
 

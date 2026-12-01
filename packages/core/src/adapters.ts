@@ -236,11 +236,29 @@ export const MIN_CHARGE: Record<string, number> = {
   CLP: 50000,
 };
 
+export interface RefundOperation {
+  refund_id: string;
+  store_id: string;
+  order_id: string;
+  provider_payment_id: string;
+  amount: number;
+  currency: string;
+  provider_account_id: string;
+  provider_mode: 'test' | 'live';
+}
+
+export interface RefundLookupInput extends RefundOperation {
+  provider_refund_id?: string | null;
+  signal?: AbortSignal;
+}
+
 export interface RefundRequest {
   /** Optional durable Sellbase claim identity sent as provider metadata. */
   refund_id?: string;
   store_id?: string;
   notify_customer?: boolean;
+  /** New recoverable order refunds; the same adapter verifies account() before the claim. */
+  operation?: RefundOperation;
   provider_payment_id: string;
   amount: number;
   reason: string;
@@ -283,6 +301,11 @@ export interface PaymentsAdapter {
   verifyWebhook(req: Request, secret: string): Promise<ProviderEvent>;
   mapEvent(evt: ProviderEvent): NormalizedPaymentEvent | null;
   refund(input: RefundRequest): Promise<RefundResult>;
+  /**
+   * Read-only reconciliation must verify the original account, mode, payment and
+   * operation identity. A complete no-match returns null; uncertainty never authorizes a POST.
+   */
+  lookupRefund?(input: RefundLookupInput): Promise<RefundResult | null>;
   /** Reads the current financial outcome; it must never initiate another refund. */
   retrieveRefund?(provider_refund_id: string): Promise<ProviderRefund>;
   /**
@@ -295,7 +318,7 @@ export interface PaymentsAdapter {
   /** Test or live credentials. */
   mode?(): 'test' | 'live';
   /** Account details for the doctor and the admin. */
-  account?(): Promise<PaymentAccount>;
+  account?(options?: { signal?: AbortSignal }): Promise<PaymentAccount>;
   /**
    * Makes sure the provider sends the events Sellbase needs to `url`. Returns the signing
    * secret when it created the endpoint (the provider only reveals it once). Without a

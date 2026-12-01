@@ -5,6 +5,7 @@ import {
   type NormalizedRefundEvent,
   type PaymentsAdapter,
   type ProviderRefund,
+  type RefundOperation,
 } from '@sellbase/core';
 import type { Sql, TransactionSql } from 'postgres';
 import type { Deps } from './deps.js';
@@ -18,11 +19,22 @@ interface PaymentRow {
 }
 interface RefundRow {
   id: string;
+  store_id: string;
   payment_id: string;
   amount: number;
   reason: string;
   status: 'pending' | 'succeeded' | 'failed';
   provider_refund_id: string | null;
+  reconciliation_version: number | null;
+  notify_customer: boolean | null;
+  provider: string | null;
+  provider_account_id: string | null;
+  provider_mode: 'test' | 'live' | null;
+  provider_payment_id: string | null;
+  currency: string | null;
+  order_id: string | null;
+  actor_type: 'staff' | 'token' | 'system' | null;
+  created_by: string | null;
   revision: string;
 }
 export interface RefundOrder {
@@ -71,7 +83,10 @@ async function paymentForRefund(
 
 async function refundsForPayment(sql: Sql | TransactionSql, paymentId: string) {
   return sql<RefundRow[]>`
-    select id, payment_id, amount, reason, status, provider_refund_id,
+    select id, store_id, payment_id, amount, reason, status, provider_refund_id,
+           reconciliation_version, notify_customer, provider, provider_account_id,
+           provider_mode, provider_payment_id, currency::text as currency,
+           order_id, actor_type, created_by,
            xmin::text || ':' || ctid::text as revision
       from sellbase.refunds where payment_id = ${paymentId} order by id`;
 }
@@ -87,6 +102,43 @@ function fingerprint(refunds: readonly RefundRow[]) {
       refund.revision,
     ]),
   );
+}
+
+/** V1 claims must keep the same complete recovery context on every settlement path. */
+function recoveryOperation(
+  refund: RefundRow,
+  storeId: string,
+  provider: string,
+  payment: PaymentRow,
+  providerPaymentId: string,
+): RefundOperation | null {
+  if (refund.reconciliation_version === null) return null;
+  if (
+    refund.reconciliation_version !== 1 ||
+    refund.store_id !== storeId ||
+    refund.payment_id !== payment.id ||
+    refund.order_id !== payment.order_id ||
+    refund.provider !== provider ||
+    refund.provider_payment_id !== providerPaymentId ||
+    refund.currency !== payment.currency ||
+    !refund.provider_account_id ||
+    (refund.provider_mode !== 'test' && refund.provider_mode !== 'live') ||
+    typeof refund.notify_customer !== 'boolean' ||
+    !refund.actor_type ||
+    (refund.actor_type === 'system' ? refund.created_by !== null : !refund.created_by)
+  ) {
+    throw invalid('The refund no longer matches its immutable recovery context.');
+  }
+  return {
+    refund_id: refund.id,
+    store_id: storeId,
+    order_id: payment.order_id,
+    provider_payment_id: providerPaymentId,
+    amount: refund.amount,
+    currency: payment.currency,
+    provider_account_id: refund.provider_account_id,
+    provider_mode: refund.provider_mode,
+  };
 }
 
 /**
@@ -106,16 +158,50 @@ export async function prepareProviderRefund(
   }
   const payment = await paymentForRefund(deps.sql, storeId, provider, event.provider_payment_id);
   const refunds = payment ? await refundsForPayment(deps.sql, payment.id) : [];
-  if (!adapter.retrieveRefund) {
+  const bound = refunds.filter((refund) => refund.provider_refund_id === event.provider_refund_id);
+  const claimed = event.refund_id
+    ? refunds.find((refund) => refund.id === event.refund_id)
+    : undefined;
+  if (bound.length > 1 || (bound[0] && claimed && bound[0].id !== claimed.id)) {
+    throw invalid('The provider refund and local claim refer to different refunds.');
+  }
+  const candidate = bound[0] ?? claimed;
+  const operation =
+    payment && candidate
+      ? recoveryOperation(candidate, storeId, provider, payment, event.provider_payment_id)
+      : null;
+  if ((operation && !adapter.lookupRefund) || (!operation && !adapter.retrieveRefund)) {
     throw sellbaseError(
       'INTERNAL_ERROR',
       'The payment adapter cannot reconcile provider refunds.',
-      'Deploy an adapter with current refund retrieval before enabling refund webhooks.',
+      'Deploy an adapter with current refund retrieval and durable lookup before enabling refund webhooks.',
     );
   }
   let current: ProviderRefund;
   try {
-    current = await adapter.retrieveRefund(event.provider_refund_id);
+    if (operation) {
+      // This bounded read verifies the original account/mode, PaymentIntent and
+      // every operation metadata field, just as the durable recovery worker does.
+      const found = await adapter.lookupRefund!({
+        ...operation,
+        provider_refund_id: event.provider_refund_id,
+      });
+      if (!found || found.provider_refund_id !== event.provider_refund_id) {
+        throw new Error('The provider did not confirm the bound refund operation.');
+      }
+      current = {
+        provider_refund_id: found.provider_refund_id,
+        provider_payment_id: operation.provider_payment_id,
+        amount: operation.amount,
+        currency: operation.currency,
+        status: found.status,
+        refund_id: operation.refund_id,
+        store_id: operation.store_id,
+        notify_customer: candidate!.notify_customer === true,
+      };
+    } else {
+      current = await adapter.retrieveRefund!(event.provider_refund_id);
+    }
   } catch {
     // Provider diagnostics can contain private data. Keep the receipt uncommitted
     // and let the provider retry; a failed read is never a financial outcome.
@@ -176,10 +262,24 @@ export async function applyRefundState(
   const unchanged = !changed && refund.provider_refund_id === next.provider_refund_id;
   // Even an authoritative observation with no financial change supersedes older
   // in-flight reads. UPDATE advances the xmin/ctid tuple fence independently of
-  // the updated_at trigger's transaction-start timestamp.
+  // the updated_at trigger's transaction-start timestamp. An accepted observation
+  // also supersedes any active durable-recovery read. Clearing its lease makes
+  // both stale worker settlement and defer fail their attempt/lease fence.
   await tx`
     update sellbase.refunds
-       set status = ${next.status}, provider_refund_id = ${next.provider_refund_id}
+       set status = ${next.status}, provider_refund_id = ${next.provider_refund_id},
+           reconcile_locked_at = case when reconciliation_version = 1
+             then null else reconcile_locked_at end,
+           reconcile_checked_at = case when reconciliation_version = 1
+             then now() else reconcile_checked_at end,
+           reconcile_next_attempt_at = case
+             when reconciliation_version = 1 and ${next.status} = 'pending'
+             then now() + interval '1 minute' else reconcile_next_attempt_at end,
+           reconcile_last_error = case when reconciliation_version = 1
+             then case when ${next.status} = 'pending'
+               then 'The provider has not confirmed a terminal refund outcome.'
+               else null end
+             else reconcile_last_error end
      where id = ${refund.id} and store_id = ${order.store_id}`;
   if (unchanged) return 'refund_unchanged';
 
@@ -292,6 +392,9 @@ export async function recordProviderRefund(
     throw invalid('The provider refund and local claim refer to different refunds.');
   }
   let refund = bound ?? claimed;
+  if (refund) {
+    recoveryOperation(refund, storeId, provider, payment, current.provider_payment_id);
+  }
   if (refund && refund.amount !== current.amount) {
     throw invalid('The provider refund amount does not match its durable local claim.');
   }
@@ -317,17 +420,23 @@ export async function recordProviderRefund(
         (store_id, payment_id, amount, reason, provider_refund_id, status)
       values (${storeId}, ${payment.id}, ${current.amount}, 'Stripe Dashboard refund',
               ${current.provider_refund_id}, 'pending')
-      returning id, payment_id, amount, reason, status, provider_refund_id,
+      returning id, store_id, payment_id, amount, reason, status, provider_refund_id,
+                reconciliation_version, notify_customer, provider, provider_account_id,
+                provider_mode, provider_payment_id, currency::text as currency,
+                order_id, actor_type, created_by,
                 xmin::text || ':' || ctid::text as revision`;
     if (!created) throw new Error('Refund insert returned no row');
     refund = created;
   }
   return applyRefundState(tx, order, refund, current, {
-    actor_type: 'webhook',
-    actor_id: null,
-    // Local claims preserve the merchant's notification choice. Stripe owns
+    actor_type: refund.reconciliation_version === 1 ? refund.actor_type! : 'webhook',
+    actor_id: refund.reconciliation_version === 1 ? refund.created_by : null,
+    // Recoverable claims use the persisted merchant notification choice. Stripe owns
     // external-refund receipts; this path must not send a second payment email.
-    notify: Boolean(claimed && current.notify_customer),
+    notify:
+      refund.reconciliation_version === 1
+        ? refund.notify_customer === true
+        : Boolean(claimed && current.notify_customer),
     provider_event_id: eventId,
     created: isNew,
   });

@@ -14,3 +14,11 @@ Integrate public main `3248b6c0bea86e86039bbb336c798c283ac4ac24` into the Stripe
 ## Validation gate
 
 Native builds, typechecks, adapter/API tests, and database tests through migrations 0000–0017 must pass before artifact packaging. Existing test results apply only to their recorded source heads and are not evidence for this merge.
+
+## Integration decisions
+
+- Git comparison found three overlapping files: Stripe adapter, core adapter contracts, and order actions. Main-only migration/RPC/test changes remain identified by their original blobs, except the Stripe test's transport-signal assertion now checks propagated cancellation.
+- Reuse the official SDK for versioned refund creation and bounded account/payment/refund reads. Preserve checkout shipping, promotion allocation, webhook mapping, and legacy refund retrieval.
+- Version-1 webhook reconciliation uses durable `lookupRefund` proof and persisted notification/actor intent. The incoming worker and API share the feature's accounting helper.
+- Every accepted version-1 webhook observation clears its active recovery lease while retaining the xmin/ctid observation update. Stale worker results and defers fail the existing attempt/lease fence. Late original pending replies keep an active worker lease; already-bound original replies preserve current state.
+- Focused tests cover the new cross-writer races and durable identity/intent. They are authored only; native qualification remains required.
