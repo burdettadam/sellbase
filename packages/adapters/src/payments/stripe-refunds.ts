@@ -79,6 +79,9 @@ export function stripeRefund(input: unknown): ProviderRefund {
     ...(binding.data.payment_store_id
       ? { payment_store_id: binding.data.payment_store_id }
       : {}),
+    ...(typeof payment !== 'string' && payment.metadata?.sellbase_payment_kind === 'live_check'
+      ? { payment_kind: 'live_check' as const }
+      : {}),
     ...(binding.data.notify_customer !== undefined
       ? { notify_customer: binding.data.notify_customer === 'true' }
       : {}),

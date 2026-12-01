@@ -170,6 +170,14 @@ describe('provider refund reconciliation', () => {
     expect((await f.send({}, id)).status).toBe(200);
   });
 
+  it('ignores the separately reconciled live-check refund without waiting for an order', async () => {
+    const f = await fixture();
+    f.current.provider_payment_id = 'pi_live_check';
+    f.current.payment_kind = 'live_check';
+    expect((await f.send())).toMatchObject({ status: 200, body: { outcome: 'ignored' } });
+    expect((await f.state()).refunds).toHaveLength(0);
+  });
+
   it('rejects a stale retrieval after another refund observation commits', async () => {
     const f = await fixture();
     f.current.status = 'pending';
