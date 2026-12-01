@@ -11,7 +11,8 @@ const FIELDS = ['first_name', 'line1', 'line2', 'city', 'state', 'postal_code', 
 /**
  * <sellbase-checkout></sellbase-checkout>: email, address (only when something ships),
  * shipping option, deposit or full payment for services, summary, then redirects to pay.
- * The order is created by the payment webhook, never by this page.
+ * Configured Stripe-hosted shipping moves address/delivery choice to Stripe for full payments.
+ * Deposits keep merchant shipping. The order is created by the webhook, never by this page.
  * Attributes: `success-url` (default config.successUrl or /gracias), `cancel-url`,
  * `country` (default MX), `consent` (text of a required checkbox, e.g. "Confirmo que soy
  * mayor de 18 años"; it is sent with the checkout). Without the attribute, the checkbox the
@@ -27,6 +28,8 @@ export class SellbaseCheckout extends SellbaseElement {
   private payMode: 'full' | 'deposit' = 'full';
   private consent = false;
   private requiredConsent: string | null = null;
+  private shippingMode: 'merchant' | 'stripe_hosted' = 'merchant';
+  private storeLoading = true;
   private sending = false;
   private error: string | null = null;
 
@@ -49,10 +52,27 @@ export class SellbaseCheckout extends SellbaseElement {
         .store()
         .then((info) => {
           this.requiredConsent = info.checkout.required_consent;
+          this.shippingMode = info.checkout.shipping_mode ?? 'merchant';
         })
         .catch(() => undefined),
     ]);
-    if (state.cart?.requires_shipping) await this.quote();
+    this.storeLoading = false;
+    if (state.cart?.requires_shipping && !this.hostedShipping()) await this.quote();
+    else this.update();
+  }
+
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    if (this.quoteTimer) clearTimeout(this.quoteTimer);
+    this.quoteTimer = null;
+  }
+
+  private hostedShipping() {
+    return (
+      Boolean(state.cart?.requires_shipping) &&
+      this.shippingMode === 'stripe_hosted' &&
+      this.payMode === 'full'
+    );
   }
 
   private consentText() {
@@ -64,7 +84,7 @@ export class SellbaseCheckout extends SellbaseElement {
   }
 
   private async quote() {
-    if (!state.token) return;
+    if (!state.token || !state.cart?.requires_shipping || this.hostedShipping()) return;
     this.quoting = true;
     this.update();
     try {
@@ -90,8 +110,14 @@ export class SellbaseCheckout extends SellbaseElement {
       this.rateId = el.value;
       this.update();
     } else if (el.name === 'pay_mode') {
+      const wasHosted = this.hostedShipping();
       this.payMode = el.value === 'deposit' ? 'deposit' : 'full';
-      this.update();
+      if (this.hostedShipping() && this.quoteTimer) {
+        clearTimeout(this.quoteTimer);
+        this.quoteTimer = null;
+      }
+      if (wasHosted && !this.hostedShipping()) void this.quote();
+      else this.update();
     } else if (el.name === 'consent') {
       this.consent = el.checked;
       this.update();
@@ -109,13 +135,22 @@ export class SellbaseCheckout extends SellbaseElement {
     }
     if (!state.token || !state.cart) return;
     const c = state.cart;
+    const hostedShipping = this.hostedShipping();
+    const merchantShipping = c.requires_shipping && !hostedShipping;
     const rate = this.rates.find((r) => r.id === this.rateId);
-    const needsAddress = c.requires_shipping && (rate?.requires_address ?? true);
+    const needsAddress = merchantShipping && (rate?.requires_address ?? true);
     const origin = window.location.origin;
     const abs = (url: string) => new URL(url, origin).toString();
     const success = this.getAttribute('success-url') ?? getConfig().successUrl ?? '/gracias';
     const cancel = this.getAttribute('cancel-url') ?? window.location.pathname;
     const consentText = this.consentText();
+    if (
+      this.storeLoading ||
+      this.sending ||
+      (consentText && !this.consent) ||
+      (merchantShipping && (!rate || this.quoting))
+    )
+      return;
     this.sending = true;
     this.error = null;
     this.update();
@@ -123,7 +158,8 @@ export class SellbaseCheckout extends SellbaseElement {
       const result = await api.checkout({
         cart_token: state.token,
         email: this.email,
-        ...(c.requires_shipping && this.rateId ? { shipping_rate_id: this.rateId } : {}),
+        ...(hostedShipping ? { shipping_mode: 'stripe_hosted' } : {}),
+        ...(merchantShipping && this.rateId ? { shipping_rate_id: this.rateId } : {}),
         ...(needsAddress ? { shipping_address: { ...this.address } } : {}),
         ...(this.payMode === 'deposit' ? { pay_mode: 'deposit' } : {}),
         ...(consentText ? { consents: [consentText] } : {}),
@@ -142,25 +178,31 @@ export class SellbaseCheckout extends SellbaseElement {
   protected render() {
     const s = t();
     const c = state.cart;
-    if (state.loading) return `<div class="skeleton" aria-busy="true"></div>`;
+    if (state.loading || this.storeLoading) return `<div class="skeleton" aria-busy="true"></div>`;
     if (!c || c.items.length === 0) return `<p>${esc(s.emptyCart)}</p>`;
     const f = (n: number) => money(n, c.currency);
+    const hostedShipping = this.hostedShipping();
+    const merchantShipping = c.requires_shipping && !hostedShipping;
     const rate = this.rates.find((r) => r.id === this.rateId);
-    const needsAddress = c.requires_shipping && (rate?.requires_address ?? true);
-    const shipping = c.requires_shipping ? (rate?.amount ?? 0) : 0;
+    const needsAddress = merchantShipping && (rate?.requires_address ?? true);
+    const shipping = merchantShipping ? (rate?.amount ?? 0) : 0;
     const input = (name: string, label: string, auto: string, required = true, id = `f-${name}`) =>
       `<label class="field" for="${id}">${esc(label)}<input class="input" part="input" id="${id}" name="${name}" autocomplete="${auto}" ${required ? 'required' : ''} value="${esc(this.address[name] ?? '')}"></label>`;
     const consentText = this.consentText();
     const deposit = c.totals.deposit_amount;
     const disabled =
-      this.sending || (Boolean(consentText) && !this.consent) || (c.requires_shipping && !rate);
+      this.sending ||
+      (Boolean(consentText) && !this.consent) ||
+      (merchantShipping && (!rate || this.quoting));
     return `<form class="checkout" data-form="checkout">
       <div class="stack">
         <fieldset><legend>${esc(s.contact)}</legend>
           <label class="field" for="f-email">${esc(s.email)}<input class="input" part="input" id="f-email" name="email" type="email" autocomplete="email" required value="${esc(this.email)}"></label>
         </fieldset>
         ${
-          c.requires_shipping
+          hostedShipping
+            ? `<fieldset><legend>${esc(s.shipping)}</legend><p class="small">${esc(s.stripeShipping)}</p></fieldset>`
+            : merchantShipping
             ? `<fieldset><legend>${esc(s.shipping)}</legend>
                 ${
                   this.rates.length
@@ -196,11 +238,12 @@ export class SellbaseCheckout extends SellbaseElement {
         <div class="totals"><dl>
           <div class="row"><dt>${esc(s.subtotal)}</dt><dd>${esc(f(c.totals.subtotal_amount))}</dd></div>
           ${c.totals.discount_amount > 0 ? `<div class="row success"><dt>${esc(s.discount)}</dt><dd>−${esc(f(c.totals.discount_amount))}</dd></div>` : ''}
-          ${c.requires_shipping ? `<div class="row"><dt>${esc(s.shipping)}</dt><dd>${esc(rate ? (shipping ? f(shipping) : s.free) : '—')}</dd></div>` : ''}
-          <div class="row strong"><dt>${esc(s.total)}</dt><dd data-total>${esc(f(c.totals.total_amount + shipping))}</dd></div>
+          ${c.requires_shipping ? `<div class="row"><dt>${esc(s.shipping)}</dt><dd>${esc(hostedShipping ? s.shippingOnStripe : rate ? (shipping ? f(shipping) : s.free) : '—')}</dd></div>` : ''}
+          <div class="row strong"><dt>${esc(hostedShipping ? s.provisionalTotal : s.total)}</dt><dd data-total>${esc(f(c.totals.total_amount + shipping))}</dd></div>
         </dl></div>
+        ${hostedShipping ? `<p class="muted small">${esc(s.stripeTotal)}</p>` : ''}
         ${consentText ? `<label class="option small" style="margin-top:1em"><input type="checkbox" name="consent" required ${this.consent ? 'checked' : ''}> ${esc(consentText)}</label>` : ''}
-        <button class="btn" part="button" type="submit" ${disabled ? 'disabled' : ''}>${esc(this.sending ? s.redirecting : s.pay)}</button>
+        <button class="btn" part="button" type="submit" ${disabled ? 'disabled' : ''}>${esc(this.sending ? s.redirecting : hostedShipping ? s.continueToStripe : s.pay)}</button>
         <p class="muted small">${esc(s.secure)}</p>
         ${this.error ? `<p class="danger small" role="alert">${esc(this.error)}</p>` : ''}
       </aside>

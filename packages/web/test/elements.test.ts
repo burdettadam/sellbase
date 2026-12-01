@@ -4,6 +4,9 @@ import { resetStore } from '../src/store.js';
 
 /** In-memory storefront API: two products, carts by token. */
 let requiredConsent: string | null = null;
+let shippingMode: 'merchant' | 'stripe_hosted' | undefined;
+let requiresShipping = true;
+let depositAmount: number | null = null;
 
 function fakeApi() {
   const products: Record<string, unknown> = {
@@ -92,7 +95,7 @@ function fakeApi() {
       email: null,
       discount_codes: [],
       rejected_discounts: [],
-      requires_shipping: true,
+      requires_shipping: requiresShipping,
       items: items.map((i) => ({
         ...i,
         product_id: 'p1',
@@ -116,7 +119,7 @@ function fakeApi() {
         tax_amount: 0,
         tax_mode: 'inclusive',
         total_amount: total,
-        deposit_amount: null,
+        deposit_amount: depositAmount,
       },
     };
   };
@@ -164,7 +167,10 @@ function fakeApi() {
         currency: 'MXN',
         locale: 'es',
         contact_email: null,
-        checkout: { required_consent: requiredConsent },
+        checkout: {
+          required_consent: requiredConsent,
+          ...(shippingMode ? { shipping_mode: shippingMode } : {}),
+        },
       });
     if (path === '/storefront/checkout') {
       checkouts.push(body);
@@ -226,6 +232,11 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  requiredConsent = null;
+  shippingMode = undefined;
+  requiresShipping = true;
+  depositAmount = null;
+  configure({ url: 'https://p.test/functions/v1/sellbase-api', anonKey: 'anon', locale: 'es' });
   api = fakeApi();
   vi.stubGlobal('fetch', api.fetchMock);
   localStorage.clear();
@@ -296,8 +307,83 @@ describe('<sellbase-add-to-cart>', () => {
 });
 
 describe('<sellbase-checkout>', () => {
-  it('quotes shipping, requires the consent and sends it with the checkout', async () => {
-    await Sellbase.cart.add('v1', 1);
+  it.each([undefined, 'merchant'] as const)(
+    'quotes shipping and keeps required consent for %s shipping mode',
+    async (mode) => {
+      shippingMode = mode;
+      await Sellbase.cart.add('v1', 1);
+      const assign = vi.fn();
+      vi.stubGlobal('location', {
+        ...window.location,
+        assign,
+        origin: 'https://tienda.test',
+        pathname: '/checkout',
+        search: '',
+      });
+      document.body.insertAdjacentHTML(
+        'beforeend',
+        '<sellbase-checkout consent="Confirmo que soy mayor de 18 años" success-url="/gracias"></sellbase-checkout>',
+      );
+      await settle();
+      const root = shadow('sellbase-checkout');
+      expect(root.textContent).toContain('Envío estándar');
+      expect(root.querySelector('[data-total]')?.textContent).toContain('989');
+      const pay = () => root.querySelector('button[type="submit"]') as HTMLButtonElement;
+      expect(pay().disabled).toBe(true); // consent not given yet
+
+      const set = (name: string, value: string) => {
+        const el = root.querySelector(`[name="${name}"]`) as HTMLInputElement;
+        el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      set('email', 'b@test.dev');
+      set('first_name', 'Ana');
+      set('line1', 'Av. Reforma 1');
+      set('city', 'CDMX');
+      set('state', 'CDMX');
+      set('postal_code', '06600');
+      const consent = root.querySelector('[name="consent"]') as HTMLInputElement;
+      consent.checked = true;
+      consent.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle();
+      expect(pay().disabled).toBe(false);
+      root
+        .querySelector('form[data-form="checkout"]')
+        ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await settle();
+      expect(api.checkouts[0]).toMatchObject({
+        email: 'b@test.dev',
+        shipping_rate_id: 'manual:flat',
+        shipping_address: { line1: 'Av. Reforma 1', postal_code: '06600', country: 'MX' },
+        consents: ['Confirmo que soy mayor de 18 años'],
+        success_url: 'https://tienda.test/gracias',
+      });
+      expect(api.checkouts[0]).not.toHaveProperty('shipping_mode');
+      expect(assign).toHaveBeenCalledWith('https://checkout.stripe.test/x');
+    },
+  );
+});
+
+describe('Stripe-hosted shipping checkout', () => {
+  const shippingCalls = () =>
+    api.fetchMock.mock.calls.filter(([url]) => url.endsWith('/shipping-rates'));
+  const setInput = (root: ShadowRoot, name: string, value: string) => {
+    const input = root.querySelector(`[name="${name}"]`) as HTMLInputElement;
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const choosePayment = (root: ShadowRoot, value: 'full' | 'deposit') => {
+    const input = root.querySelector(
+      `[name="pay_mode"][value="${value}"]`,
+    ) as HTMLInputElement;
+    input.checked = true;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const submit = (root: ShadowRoot) =>
+    root
+      .querySelector('form[data-form="checkout"]')
+      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  const stubRedirect = () => {
     const assign = vi.fn();
     vi.stubGlobal('location', {
       ...window.location,
@@ -306,45 +392,130 @@ describe('<sellbase-checkout>', () => {
       pathname: '/checkout',
       search: '',
     });
-    document.body.insertAdjacentHTML(
-      'beforeend',
-      '<sellbase-checkout consent="Confirmo que soy mayor de 18 años" success-url="/gracias"></sellbase-checkout>',
-    );
+    return assign;
+  };
+
+  it.each(['es', 'en'] as const)(
+    'collects contact/consent and delegates delivery with a provisional total (%s)',
+    async (locale) => {
+      shippingMode = 'stripe_hosted';
+      requiredConsent = 'I accept the store terms';
+      configure({ url: 'https://p.test/functions/v1/sellbase-api', anonKey: 'anon', locale });
+      const assign = stubRedirect();
+      await Sellbase.cart.add('v1', 1);
+      document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+      await settle();
+      const root = shadow('sellbase-checkout');
+      const pay = () => root.querySelector('button[type="submit"]') as HTMLButtonElement;
+      expect(root.textContent).toContain(
+        locale === 'en'
+          ? 'Choose delivery and enter your address on Stripe.'
+          : 'Elige la entrega e ingresa tu dirección en Stripe.',
+      );
+      expect(root.textContent).toContain(
+        locale === 'en'
+          ? 'Stripe will show the final total after you choose delivery.'
+          : 'El total final se muestra en Stripe después de elegir la entrega.',
+      );
+      expect(
+        root.querySelector('[data-total]')?.parentElement?.querySelector('dt')?.textContent,
+      ).toBe(locale === 'en' ? 'Provisional amount' : 'Importe provisional');
+      expect(root.querySelector('[name="line1"]')).toBeNull();
+      expect(root.querySelector('[name="rate"]')).toBeNull();
+      expect(root.querySelector('[name="email"]')?.hasAttribute('required')).toBe(true);
+      expect(root.querySelector('[name="consent"]')?.hasAttribute('required')).toBe(true);
+      expect(shippingCalls()).toHaveLength(0);
+      expect(pay().disabled).toBe(true);
+
+      setInput(root, 'email', 'hosted@test.dev');
+      submit(root);
+      await settle();
+      expect(api.checkouts).toHaveLength(0);
+      const consent = root.querySelector('[name="consent"]') as HTMLInputElement;
+      consent.checked = true;
+      consent.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(pay().disabled).toBe(false);
+      expect(pay().textContent).toBe(locale === 'en' ? 'Continue to Stripe' : 'Continuar a Stripe');
+      submit(root);
+      await settle();
+      expect(api.checkouts).toHaveLength(1);
+      expect(api.checkouts[0]).toMatchObject({
+        email: 'hosted@test.dev',
+        shipping_mode: 'stripe_hosted',
+        consents: ['I accept the store terms'],
+        success_url: 'https://tienda.test/gracias',
+      });
+      expect(api.checkouts[0]).not.toHaveProperty('shipping_rate_id');
+      expect(api.checkouts[0]).not.toHaveProperty('shipping_address');
+      expect(api.checkouts[0]).not.toHaveProperty('pay_mode');
+      expect(shippingCalls()).toHaveLength(0);
+      expect(assign).toHaveBeenCalledWith('https://checkout.stripe.test/x');
+    },
+  );
+
+  it('restores merchant address and rates for deposits and can switch back to hosted full payment', async () => {
+    shippingMode = 'stripe_hosted';
+    depositAmount = 20000;
+    stubRedirect();
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
     await settle();
     const root = shadow('sellbase-checkout');
-    expect(root.textContent).toContain('Envío estándar');
-    expect(root.querySelector('[data-total]')?.textContent).toContain('989');
-    const pay = () => root.querySelector('button[type="submit"]') as HTMLButtonElement;
-    expect(pay().disabled).toBe(true); // consent not given yet
-
-    const set = (name: string, value: string) => {
-      const el = root.querySelector(`[name="${name}"]`) as HTMLInputElement;
-      el.value = value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    };
-    set('email', 'b@test.dev');
-    set('first_name', 'Ana');
-    set('line1', 'Av. Reforma 1');
-    set('city', 'CDMX');
-    set('state', 'CDMX');
-    set('postal_code', '06600');
-    const consent = root.querySelector('[name="consent"]') as HTMLInputElement;
-    consent.checked = true;
-    consent.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(shippingCalls()).toHaveLength(0);
+    choosePayment(root, 'deposit');
     await settle();
-    expect(pay().disabled).toBe(false);
-    root
-      .querySelector('form[data-form="checkout"]')
-      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    expect(shippingCalls()).toHaveLength(1);
+    expect(root.querySelector('[name="line1"]')?.hasAttribute('required')).toBe(true);
+    expect(root.textContent).toContain('Envío estándar');
+    expect(root.textContent).not.toContain('Importe provisional');
+    expect(root.querySelector('[data-total]')?.textContent).toContain('989');
+
+    choosePayment(root, 'full');
+    await settle();
+    expect(root.querySelector('[name="line1"]')).toBeNull();
+    expect(root.querySelector('[name="rate"]')).toBeNull();
+    expect(root.textContent).toContain('Importe provisional');
+    expect(root.querySelector('[data-total]')?.textContent).toContain('890');
+    expect(shippingCalls()).toHaveLength(1);
+
+    choosePayment(root, 'deposit');
+    await settle();
+    expect(shippingCalls()).toHaveLength(2);
+    setInput(root, 'email', 'deposit@test.dev');
+    setInput(root, 'first_name', 'Test');
+    setInput(root, 'line1', 'Test Street 1');
+    setInput(root, 'city', 'Test City');
+    setInput(root, 'state', 'Test State');
+    setInput(root, 'postal_code', '12345');
+    submit(root);
     await settle();
     expect(api.checkouts[0]).toMatchObject({
-      email: 'b@test.dev',
+      pay_mode: 'deposit',
       shipping_rate_id: 'manual:flat',
-      shipping_address: { line1: 'Av. Reforma 1', postal_code: '06600', country: 'MX' },
-      consents: ['Confirmo que soy mayor de 18 años'],
-      success_url: 'https://tienda.test/gracias',
+      shipping_address: { line1: 'Test Street 1', postal_code: '12345', country: 'MX' },
     });
-    expect(assign).toHaveBeenCalledWith('https://checkout.stripe.test/x');
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_mode');
+  });
+
+  it('does not request hosted shipping for a cart without delivery', async () => {
+    shippingMode = 'stripe_hosted';
+    requiresShipping = false;
+    stubRedirect();
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    const root = shadow('sellbase-checkout');
+    expect(root.querySelector('[name="line1"]')).toBeNull();
+    expect(root.querySelector('[name="rate"]')).toBeNull();
+    expect(root.textContent).not.toContain('Importe provisional');
+    expect(shippingCalls()).toHaveLength(0);
+    setInput(root, 'email', 'digital@test.dev');
+    submit(root);
+    await settle();
+    expect(api.checkouts).toHaveLength(1);
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_mode');
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_address');
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_rate_id');
   });
 });
 

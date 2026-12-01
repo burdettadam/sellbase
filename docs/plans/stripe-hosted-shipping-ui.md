@@ -28,4 +28,4 @@ Run web tests, affected typechecks/builds and formatting in the existing native 
 
 ## Current evidence
 
-Implementation and native verification are pending at the start of this plan. Source review confirms that the existing web element already loads required consent, while the copied React checkout needs a store-settings read. Native commands and their results must be recorded by the integrating task.
+The client implementation and focused web-element tests have been added. The registry and Next.js example are identical. No tests or builds have run in this branch's authoring session; the new optional API contract must be integrated before typechecking. Native commands and their results must be recorded by the integrating task.
