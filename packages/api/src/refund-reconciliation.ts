@@ -1,12 +1,11 @@
 import {
-  derivePaymentStatus,
-  formatMoney,
   sellbaseError,
   type PaymentsAdapter,
   type RefundOperation,
   type RefundResult,
 } from '@sellbase/core';
 import type { Deps } from './deps.js';
+import { applyRefundState } from './refund-provider-events.js';
 
 type RefundStatus = RefundResult['status'];
 interface RefundRow {
@@ -182,7 +181,12 @@ export async function settleRefund(
     demand(!row.provider_refund_id || row.provider_refund_id === result.provider_refund_id, row.id);
 
     // Never let an older response regress a terminal outcome or apply its effects twice.
-    if (row.status !== 'pending') {
+    // A verified webhook may bind a still-pending refund before the original POST
+    // returns. That read is newer than this create response; preserve it too.
+    if (
+      row.status !== 'pending' ||
+      (input.attempt === undefined && row.provider_refund_id !== null)
+    ) {
       demand(row.provider_refund_id, row.id);
       return {
         status: row.status,
@@ -266,36 +270,13 @@ export async function settleRefund(
       );
     }
 
-    await tx`
-      update sellbase.refunds
-         set status = ${result.status}, provider_refund_id = ${result.provider_refund_id},
-             reconcile_locked_at = null, reconcile_checked_at = now(), reconcile_last_error = null
-       where id = ${row.id}`;
-    if (result.status === 'succeeded') {
-      const refunded = order.amount_refunded + row.amount;
-      await tx`
-        update sellbase.orders set amount_refunded = ${refunded},
-          payment_status = ${derivePaymentStatus({
-            total_amount: order.total_amount,
-            amount_paid: order.amount_paid,
-            amount_refunded: refunded,
-          })}
-         where id = ${order.id}`;
-      const data = { amount: row.amount, refund_id: row.id, reason: row.reason };
-      await tx`
-        insert into sellbase.order_events
-          (store_id, order_id, type, message, data, actor_type, actor_id)
-        values (${row.store_id}, ${row.order_id}, 'refund.created',
-          ${`Refunded ${formatMoney(row.amount, row.currency)}: ${row.reason}`},
-          ${tx.json(data)}, ${row.actor_type}, ${row.created_by})`;
-      await tx`
-        insert into sellbase.audit_log
-          (store_id, actor_type, actor_id, action, entity, entity_id, diff)
-        values (${row.store_id}, ${row.actor_type}, ${row.created_by}, 'refund.created',
-          'order', ${row.order_id}, ${tx.json(data)})`;
-      await tx`select sellbase.emit_event(${row.store_id}, 'refund.created', 'order',
-        ${row.order_id}, ${tx.json({ amount: row.amount, notify: row.notify_customer })})`;
-    }
+    // Both recovery and verified provider events share the same ledger/audit/outbox
+    // finalizer. It also clears the active lease, fencing an older in-flight worker.
+    await applyRefundState(tx, order, row, result, {
+      actor_type: row.actor_type,
+      actor_id: row.created_by,
+      notify: row.notify_customer,
+    });
     return {
       status: result.status,
       amount: row.amount,

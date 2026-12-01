@@ -6,6 +6,9 @@ import { kickJobs } from './jobs.js';
 import { completeLiveCheck } from './stripe-live.js';
 import { recordCheckoutProviderState } from './checkout-lifecycle.js';
 import { recordIssuedOrderPayment } from './order-payment-links.js';
+import { prepareHostedShipping, reconcileHostedShipping } from './hosted-shipping.js';
+import { prepareHostedDiscounts, reconcileHostedDiscounts } from './hosted-discounts.js';
+import { prepareProviderRefund, recordProviderRefund } from './refund-provider-events.js';
 
 /**
  * Payment provider webhooks (SPEC §8 step 3). Signature first, then the event id is
@@ -46,6 +49,30 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         );
       });
       const normalized = adapter.mapEvent(event);
+      // A committed receipt needs no additional provider I/O. Keep the transactional
+      // insert below for concurrent first deliveries. Live-check duplicates still
+      // revisit their separate durable recovery claim.
+      if (
+        normalized?.type === 'refund.updated' ||
+        (normalized?.type === 'checkout.paid' && (normalized.shipping || normalized.discounts))
+      ) {
+        const seen = await deps.sql`
+          select event_id from sellbase.processed_webhooks
+           where provider = ${provider} and event_id = ${event.id}`;
+        if (seen.length > 0) return c.json({ received: true, outcome: 'duplicate' });
+      }
+      const shippingRate =
+        normalized?.type === 'checkout.paid'
+          ? await prepareHostedShipping(deps, storeId, adapter, normalized)
+          : null;
+      const refund =
+        normalized?.type === 'refund.updated'
+          ? await prepareProviderRefund(deps, storeId, provider, adapter, normalized)
+          : null;
+      const discountPricing =
+        normalized?.type === 'checkout.paid'
+          ? await prepareHostedDiscounts(deps, storeId, adapter, normalized)
+          : null;
 
       const outcome = await deps.sql.begin(async (tx) => {
         const fresh = await tx`
@@ -58,6 +85,23 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
              set config = config || ${tx.json({ last_webhook_at: deps.now().toISOString(), ...(event.livemode !== undefined ? { last_webhook_livemode: event.livemode } : {}) } as never)}
            where store_id = ${storeId} and provider = ${provider}`;
         if (!normalized) return 'ignored';
+        const selectedPricing =
+          normalized.type === 'checkout.paid'
+            ? await reconcileHostedDiscounts(
+                tx,
+                storeId,
+                provider,
+                normalized,
+                discountPricing,
+                shippingRate,
+              )
+            : null;
+        const selectedShipping =
+          normalized.type === 'checkout.paid'
+            ? selectedPricing
+              ? selectedPricing.shipping
+              : await reconcileHostedShipping(tx, storeId, provider, normalized, shippingRate)
+            : null;
         if ('checkout_session_id' in normalized) {
           await recordCheckoutProviderState(tx, {
             storeId,
@@ -78,6 +122,10 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
           });
         }
         switch (normalized.type) {
+          case 'refund.updated':
+            return refund
+              ? recordProviderRefund(tx, storeId, provider, refund, event.id)
+              : 'ignored';
           case 'checkout.paid':
             await tx`select sellbase.place_order_from_checkout(${normalized.checkout_session_id}, ${tx.json(
               {
@@ -89,6 +137,17 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
                 raw: normalized.raw,
               } as never,
             )})`;
+            if (selectedShipping || selectedPricing?.discounts) {
+              await tx`
+                update sellbase.orders
+                   set metadata = metadata || ${tx.json({
+                     ...(selectedShipping ? { shipping_selection: selectedShipping } : {}),
+                     ...(selectedPricing?.discounts
+                       ? { stripe_discounts: selectedPricing.discounts }
+                       : {}),
+                   } as never)}
+                 where checkout_session_id = ${normalized.checkout_session_id} and store_id = ${storeId}`;
+            }
             return 'order_placed';
           case 'order.balance_paid':
             return recordIssuedOrderPayment(tx, storeId, provider, normalized);
@@ -106,7 +165,12 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         }
       });
       // Deliver files and send the confirmation right away; pg_cron retries if this fails.
-      if (outcome === 'order_placed' || outcome === 'balance_recorded') kickJobs(deps);
+      if (
+        outcome === 'order_placed' ||
+        outcome === 'balance_recorded' ||
+        outcome === 'refund_recorded'
+      )
+        kickJobs(deps);
       // A receipt may have committed before the live-check claim. Revisit duplicates
       // so unclaimed work recovers; the claim prevents another provider refund attempt.
       if (

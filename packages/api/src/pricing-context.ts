@@ -1,10 +1,12 @@
 import {
   calculateTotals,
+  canUseHostedDiscounts,
   sellbaseError,
   storeSettings,
   type CartLineWithCatalog,
   type CartView,
   type PricingInput,
+  type PaymentsAdapter,
   type TaxSettings,
 } from '@sellbase/core';
 import type { Sql } from 'postgres';
@@ -211,7 +213,7 @@ export async function loadCartPricing(sql: Sql, storeId: string, token: string, 
     discounts,
     tax: store.tax,
   };
-  return { cart, lines, pricing, totals: calculateTotals(pricing) };
+  return { store, cart, lines, pricing, totals: calculateTotals(pricing) };
 }
 
 /** The cart as the storefront sees it, with totals always computed on the server. */
@@ -220,10 +222,24 @@ export async function cartView(
   storeId: string,
   token: string,
   now: Date,
+  payments?: () => Promise<PaymentsAdapter | null>,
 ): Promise<CartView> {
-  const { cart, lines, totals } = await loadCartPricing(sql, storeId, token, now);
+  const { store, cart, lines, totals } = await loadCartPricing(sql, storeId, token, now);
+  const eligible = canUseHostedDiscounts({
+    configuredCurrency: store.settings.checkout?.stripe_hosted_discounts?.currency,
+    storeCurrency: store.default_currency,
+    cartCurrency: cart.currency,
+    tax: store.tax,
+    codes: cart.discount_codes,
+    appliedDiscountCount: totals.applied_discounts.length,
+    lineCount: lines.length,
+  });
+  const provider = eligible ? await payments?.() : null;
   return {
     token: cart.token,
+    ...(provider?.id === 'stripe' && provider.retrieveCheckoutDiscounts
+      ? { discount_mode: 'stripe_hosted' as const }
+      : {}),
     currency: cart.currency,
     status: cart.status,
     email: cart.email,

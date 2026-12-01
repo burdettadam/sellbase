@@ -9,11 +9,79 @@ import type { Address, PaymentMethod } from './schemas/index.js';
 // ── Payments ─────────────────────────────────────────────────────────────────
 
 export interface CheckoutLineForProvider {
+  /** Stable cart-line binding for opt-in provider discount reconciliation. */
+  line_id?: string;
   title: string;
   quantity: number;
   /** Final per-line total after discounts, in minor units. */
   total_amount: number;
   image_url?: string;
+}
+
+export interface HostedShippingForProvider {
+  allowed_countries: string[];
+  /** Final fixed charges in the checkout currency, including local tax/discounts. */
+  options: { id: string; label: string; amount: number }[];
+}
+
+/** Selected shipping evidence from a verified payment-provider event. */
+export interface CheckoutShippingEvidence {
+  store_id: string;
+  checkout_session_id: string;
+  provider_rate_id: string;
+  amount: number;
+  /** Session merchandise subtotal, including any precomputed tax line. */
+  line_amount: number;
+  tax_amount: number;
+  discount_amount: number;
+  address: Address;
+}
+
+export interface ProviderShippingRate {
+  provider_rate_id: string;
+  amount: number;
+  currency: string;
+  store_id: string;
+  checkout_session_id: string;
+  option_id: string;
+}
+
+/** Monetary evidence from the signed Checkout Session, before any provider reads. */
+export interface CheckoutDiscountEvidence {
+  store_id: string;
+  checkout_session_id: string;
+  line_amount: number;
+  discount_amount: number;
+  shipping_amount: number;
+  tax_amount: number;
+}
+
+export interface ProviderCheckoutDiscount {
+  discount_id: string;
+  coupon_id: string;
+  promotion_code_id: string | null;
+}
+
+export interface ProviderCheckoutDiscountLine {
+  provider_line_id: string;
+  line_id: string;
+  store_id: string;
+  checkout_session_id: string;
+  currency: string;
+  quantity: number;
+  subtotal_amount: number;
+  discount_amount: number;
+  tax_amount: number;
+  total_amount: number;
+}
+
+/** Complete current provider allocation; the API binds it to its immutable context. */
+export interface ProviderCheckoutDiscounts extends CheckoutDiscountEvidence {
+  provider_session_id: string;
+  currency: string;
+  amount: number;
+  discounts: ProviderCheckoutDiscount[];
+  lines: ProviderCheckoutDiscountLine[];
 }
 
 export interface CreateCheckoutInput {
@@ -29,6 +97,9 @@ export interface CreateCheckoutInput {
   email: string;
   lines: CheckoutLineForProvider[];
   shipping_amount: number;
+  hosted_shipping?: HostedShippingForProvider;
+  /** Explicit connected-account promotion-code authority; never enabled by default. */
+  discount_mode?: 'stripe_hosted';
   success_url: string;
   cancel_url: string;
   /** Target hold expiry. Providers with a longer minimum must confirm cancellation. */
@@ -65,7 +136,29 @@ export interface ProviderEvent {
   livemode?: boolean;
 }
 
+/** Verified current provider state; metadata can bind a claim, never select an order. */
+export interface ProviderRefund {
+  provider_refund_id: string;
+  provider_payment_id: string;
+  amount: number;
+  currency: string;
+  status: 'pending' | 'succeeded' | 'failed';
+  refund_id?: string;
+  store_id?: string;
+  /** Store marker on an expanded payment, used only to detect not-yet-recorded payments. */
+  payment_store_id?: string;
+  /** Live-verification charges have no order ledger and are reconciled separately. */
+  payment_kind?: 'live_check';
+  notify_customer?: boolean;
+}
+
+export type NormalizedRefundEvent = ProviderRefund & {
+  type: 'refund.updated';
+  provider_event_id: string;
+};
+
 export type NormalizedPaymentEvent =
+  | NormalizedRefundEvent
   | {
       type: 'checkout.paid';
       provider_event_id: string;
@@ -76,6 +169,8 @@ export type NormalizedPaymentEvent =
       amount: number;
       currency: string;
       raw: unknown;
+      shipping?: CheckoutShippingEvidence;
+      discounts?: CheckoutDiscountEvidence;
     }
   | {
       type: 'checkout.expired';
@@ -158,12 +253,16 @@ export interface RefundLookupInput extends RefundOperation {
 }
 
 export interface RefundRequest {
+  /** Optional durable Sellbase claim identity sent as provider metadata. */
+  refund_id?: string;
+  store_id?: string;
+  notify_customer?: boolean;
+  /** New recoverable order refunds; the same adapter verifies account() before the claim. */
+  operation?: RefundOperation;
   provider_payment_id: string;
   amount: number;
   reason: string;
   idempotency_key: string;
-  /** New recoverable order refunds; the same adapter verifies account() before the claim. */
-  operation?: RefundOperation;
 }
 
 export interface SandboxChargeInput {
@@ -189,6 +288,10 @@ export interface PaymentsAdapter {
   id: string;
   supportedMethods(country: string, currency: string): PaymentMethod[];
   createCheckout(input: CreateCheckoutInput): Promise<CreateCheckoutResult>;
+  /** Retrieve the immutable provider rate and its checkout binding; never quote client input. */
+  retrieveShippingRate?(provider_rate_id: string): Promise<ProviderShippingRate>;
+  /** Retrieve the complete provider line allocation for an opted-in checkout. */
+  retrieveCheckoutDiscounts?(providerSessionId: string): Promise<ProviderCheckoutDiscounts>;
   /**
    * Confirm a session's state, expiring it if still open. Only `expired` authorizes
    * releasing a hold. Errors (including 404s/timeouts) must never imply expiry.
@@ -203,6 +306,8 @@ export interface PaymentsAdapter {
    * operation identity. A complete no-match returns null; uncertainty never authorizes a POST.
    */
   lookupRefund?(input: RefundLookupInput): Promise<RefundResult | null>;
+  /** Reads the current financial outcome; it must never initiate another refund. */
+  retrieveRefund?(provider_refund_id: string): Promise<ProviderRefund>;
   /**
    * Test mode only: charges a provider test card server-side so `test_purchase` can run a
    * real payment without a browser. Must refuse with live credentials.

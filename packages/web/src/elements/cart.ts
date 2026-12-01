@@ -9,6 +9,7 @@ import { cart, loadCart, setDrawer, state } from '../store.js';
 export function cartBody(c: CartView) {
   const s = t();
   const f = (n: number) => money(n, c.currency);
+  const hostedDiscounts = c.discount_mode === 'stripe_hosted';
   const lines = c.items
     .map(
       (i) => `<li class="line" part="line">
@@ -40,24 +41,30 @@ export function cartBody(c: CartView) {
   const applied = c.discount_codes
     .map((code) => {
       const problem = c.rejected_discounts.find((r) => r.code === code);
-      return `<p class="row small"><span class="${problem ? 'danger' : 'success'}">${esc(problem ? `${code}: ${problem.hint}` : s.codeApplied(code))}</span><button type="button" class="link" data-action="remove-code" data-code="${esc(code)}" aria-label="${esc(`${s.remove} ${code}`)}">${esc(s.remove)}</button></p>`;
+      return `<p class="row small"><span class="${problem ? 'danger' : 'success'}">${esc(problem ? `${code}: ${problem.hint}` : hostedDiscounts ? code : s.codeApplied(code))}</span><button type="button" class="link" data-action="remove-code" data-code="${esc(code)}" aria-label="${esc(`${s.remove} ${code}`)}">${esc(s.remove)}</button></p>`;
     })
     .join('');
   return `<ul class="lines" aria-live="polite">${lines}</ul>
+  ${
+    hostedDiscounts
+      ? `<p class="muted small">${esc(s.stripeDiscounts)}</p>${tot.deposit_amount !== null ? `<p class="muted small">${esc(s.stripeDiscountDeposit)}</p>` : ''}`
+      : `
   <form class="code" data-form="discount">
     <label for="code" class="sr-only">${esc(s.discountCode)}</label>
     <input class="input" id="code" name="code" placeholder="${esc(s.discountCode)}" autocomplete="off" part="input">
     <button class="btn btn--ghost" type="submit">${esc(s.apply)}</button>
-  </form>
-  <div aria-live="polite">${applied}${state.error && state.error.code.startsWith('DISCOUNT') ? `<p class="danger small" role="alert">${esc(state.error.message)}</p>` : ''}</div>
+  </form>`
+  }
+  <div aria-live="polite">${applied}${!hostedDiscounts && state.error && state.error.code.startsWith('DISCOUNT') ? `<p class="danger small" role="alert">${esc(state.error.message)}</p>` : ''}</div>
   <div class="totals" part="total">
     <dl>
       <div class="row"><dt>${esc(s.subtotal)}</dt><dd>${esc(f(tot.subtotal_amount))}</dd></div>
       ${tot.discount_amount > 0 ? `<div class="row success"><dt>${esc(s.discount)}</dt><dd>−${esc(f(tot.discount_amount))}</dd></div>` : ''}
-      ${tot.tax_mode === 'exclusive' && tot.tax_amount > 0 ? `<div class="row"><dt>${esc(s.taxes)}</dt><dd>${esc(f(tot.tax_amount))}</dd></div>` : ''}
-      <div class="row strong"><dt>${esc(s.total)}</dt><dd>${esc(f(tot.total_amount))}</dd></div>
+      ${tot.tax_mode === 'exclusive' && tot.tax_amount > 0 ? `<div class="row"><dt>${esc(hostedDiscounts ? s.estimatedTaxes : s.taxes)}</dt><dd>${esc(f(tot.tax_amount))}</dd></div>` : ''}
+      <div class="row strong"><dt>${esc(hostedDiscounts ? s.provisionalTotal : s.total)}</dt><dd>${esc(f(tot.total_amount))}</dd></div>
     </dl>
-    ${tot.tax_mode === 'inclusive' && tot.tax_amount > 0 ? `<p class="muted small">${esc(s.taxIncluded(f(tot.tax_amount)))}</p>` : ''}
+    ${tot.tax_mode === 'inclusive' && tot.tax_amount > 0 ? `<p class="muted small">${esc(hostedDiscounts ? s.estimatedTaxIncluded(f(tot.tax_amount)) : s.taxIncluded(f(tot.tax_amount)))}</p>` : ''}
+    ${hostedDiscounts ? `<p class="muted small">${esc(s.stripeTotal)}</p>` : ''}
     ${c.requires_shipping ? `<p class="muted small">${esc(s.shippingAtCheckout)}</p>` : ''}
   </div>`;
 }
@@ -91,7 +98,7 @@ export function handleCartAction(action: string, el: HTMLElement) {
 }
 
 export function handleCartSubmit(form: HTMLFormElement) {
-  if (form.dataset.form !== 'discount') return;
+  if (form.dataset.form !== 'discount' || state.cart?.discount_mode === 'stripe_hosted') return;
   const code = (new FormData(form).get('code') as string | null)?.trim().toUpperCase();
   if (code) void cart.applyDiscount(code).catch(() => undefined);
 }

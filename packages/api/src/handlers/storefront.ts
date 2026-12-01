@@ -1,4 +1,13 @@
-import { calculateTotals, planCheckout, routes, sellbaseError } from '@sellbase/core';
+import {
+  calculateTotals,
+  canUseHostedDiscounts,
+  freezeHostedDiscounts,
+  hostedDiscountTaxSupported,
+  planCheckout,
+  planHostedShipping,
+  routes,
+  sellbaseError,
+} from '@sellbase/core';
 import type { Hono } from 'hono';
 import { randomToken, sha256Hex } from '../auth.js';
 import type { Deps } from '../deps.js';
@@ -92,11 +101,11 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     await sql`
       insert into sellbase.carts (store_id, token, currency, email)
       values (${storeId}, ${token}, ${body.currency ?? store.default_currency}, ${body.email ?? null})`;
-    return cartView(sql, storeId, token, deps.now());
+    return cartView(sql, storeId, token, deps.now(), () => deps.payments(storeId));
   });
 
   register(app, deps, options, routes.cartGet, ({ storeId, params }) =>
-    cartView(sql, storeId, params.token, deps.now()),
+    cartView(sql, storeId, params.token, deps.now(), () => deps.payments(storeId)),
   );
 
   register(app, deps, options, routes.cartItemAdd, async ({ storeId, params, body }) => {
@@ -155,7 +164,7 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
         do update set quantity = least(sellbase.cart_items.quantity + excluded.quantity, 999)`;
     }
     await sql`update sellbase.carts set updated_at = now() where id = ${cart.id}`;
-    return cartView(sql, storeId, params.token, deps.now());
+    return cartView(sql, storeId, params.token, deps.now(), () => deps.payments(storeId));
   });
 
   register(app, deps, options, routes.cartItemUpdate, async ({ storeId, params, body }) => {
@@ -170,14 +179,14 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
         params.item_id,
         'Get item ids from GET /storefront/carts/:token.',
       );
-    return cartView(sql, storeId, params.token, deps.now());
+    return cartView(sql, storeId, params.token, deps.now(), () => deps.payments(storeId));
   });
 
   register(app, deps, options, routes.cartItemRemove, async ({ storeId, params }) => {
     const cart = await loadCart(sql, storeId, params.token);
     assertCartOpen(cart);
     await sql`delete from sellbase.cart_items where id = ${params.item_id} and cart_id = ${cart.id}`;
-    return cartView(sql, storeId, params.token, deps.now());
+    return cartView(sql, storeId, params.token, deps.now(), () => deps.payments(storeId));
   });
 
   register(app, deps, options, routes.cartDiscountApply, async ({ storeId, params, body }) => {
@@ -188,7 +197,9 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     await sql`
       update sellbase.carts set discount_codes = array(select distinct unnest(discount_codes || ${sql.array([code])}))
        where id = ${cart.id}`;
-    const view = await cartView(sql, storeId, params.token, deps.now());
+    const view = await cartView(sql, storeId, params.token, deps.now(), () =>
+      deps.payments(storeId),
+    );
     const rejected = view.rejected_discounts.find((d) => d.code === code);
     if (rejected) {
       await sql`update sellbase.carts set discount_codes = array_remove(discount_codes, ${code}) where id = ${cart.id}`;
@@ -208,7 +219,7 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     const cart = await loadCart(sql, storeId, params.token);
     assertCartOpen(cart);
     await sql`update sellbase.carts set discount_codes = array_remove(discount_codes, ${params.code.toUpperCase()}) where id = ${cart.id}`;
-    return cartView(sql, storeId, params.token, deps.now());
+    return cartView(sql, storeId, params.token, deps.now(), () => deps.payments(storeId));
   });
 
   register(app, deps, options, routes.cartShippingRates, async ({ storeId, params, body }) => {
@@ -266,9 +277,25 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     const discounts = await loadDiscounts(sql, storeId, cart.discount_codes, deps.now());
 
     const needsShipping = lines.some((l) => l.product_type === 'physical' && l.requires_shipping);
+    const hostedRequested = needsShipping && body.shipping_mode === 'stripe_hosted';
+    const hostedSettings = store.settings.checkout?.stripe_hosted_shipping;
+    if (hostedRequested && (!hostedSettings || body.pay_mode !== 'full')) {
+      throw sellbaseError(
+        'VALIDATION_ERROR',
+        'Stripe-hosted shipping is not available for this checkout.',
+        'Enable fixed hosted shipping settings and use full payment, or use merchant shipping.',
+      );
+    }
+    const hosted =
+      hostedRequested && hostedSettings
+        ? planHostedShipping(
+            { currency: cart.currency, lines, discounts, tax: store.tax },
+            hostedSettings,
+          )
+        : null;
     let shippingAmount = 0;
-    let shippingSelection: Record<string, unknown> | null = null;
-    if (needsShipping) {
+    let shippingSelection: Record<string, unknown> | null = hosted?.context ?? null;
+    if (needsShipping && !hosted) {
       if (!body.shipping_rate_id) {
         throw sellbaseError(
           'VALIDATION_ERROR',
@@ -276,7 +303,9 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
           'Get options from POST /storefront/carts/:token/shipping-rates and send shipping_rate_id.',
         );
       }
-      const preview = await cartView(sql, storeId, cart.token, deps.now());
+      const preview = await cartView(sql, storeId, cart.token, deps.now(), () =>
+        deps.payments(storeId),
+      );
       const rates = await (
         await deps.shipping(storeId)
       ).quote({
@@ -306,13 +335,35 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
       shippingSelection = rate as unknown as Record<string, unknown>;
     }
 
-    const plan = planCheckout({
-      currency: cart.currency,
-      lines,
-      discounts,
-      shipping_amount: shippingAmount,
-      tax: store.tax,
-    });
+    const plan =
+      hosted?.plan ??
+      planCheckout({
+        currency: cart.currency,
+        lines,
+        discounts,
+        shipping_amount: shippingAmount,
+        tax: store.tax,
+      });
+    const discountRequested = body.discount_mode === 'stripe_hosted';
+    if (
+      discountRequested &&
+      (body.pay_mode !== 'full' ||
+        !canUseHostedDiscounts({
+          configuredCurrency: store.settings.checkout?.stripe_hosted_discounts?.currency,
+          storeCurrency: store.default_currency,
+          cartCurrency: cart.currency,
+          tax: store.tax,
+          codes: cart.discount_codes,
+          appliedDiscountCount: plan.totals.applied_discounts.length,
+          lineCount: lines.length,
+        }))
+    ) {
+      throw sellbaseError(
+        'VALIDATION_ERROR',
+        'Stripe-hosted discounts are not available for this checkout.',
+        'Use full payment, matching configured currency, inclusive or zero tax, and no Sellbase discounts; otherwise use merchant discounts.',
+      );
+    }
     const unavailable = lines.find((l) => !l.tracked_available);
     if (unavailable) {
       throw sellbaseError(
@@ -345,6 +396,26 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
         'The store owner must connect a payment provider: POST /integrations/stripe/connect.',
       );
     }
+    if (hosted && (payments.id !== 'stripe' || !payments.retrieveShippingRate)) {
+      throw sellbaseError(
+        'VALIDATION_ERROR',
+        'The payment provider cannot reconcile hosted shipping.',
+        'Use an updated Stripe adapter or keep merchant shipping.',
+      );
+    }
+    if (discountRequested && (payments.id !== 'stripe' || !payments.retrieveCheckoutDiscounts)) {
+      throw sellbaseError(
+        'VALIDATION_ERROR',
+        'The payment provider cannot reconcile hosted discounts.',
+        'Use an updated Stripe adapter or keep merchant discounts.',
+      );
+    }
+    const discountContext = discountRequested
+      ? freezeHostedDiscounts({ currency: cart.currency, tax: store.tax, lines, plan })
+      : null;
+    const totalsSnapshot = discountContext
+      ? { ...plan.totals, stripe_hosted_discounts: discountContext }
+      : plan.totals;
 
     // Services: resolve each chosen time into a resource and occupied range to hold.
     const { snapshot, hasBookings } = await withBookings(
@@ -361,8 +432,8 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     // Two statements on purpose: a volatile function in WHERE would run once per scanned row.
     const [created] = await sql<{ id: string }[]>`
       select sellbase.create_checkout_session(
-         ${cart.id}, ${payments.id}, ${sql.json(snapshot as never)}, ${sql.json(plan.totals as never)},
-         ${body.email}, ${body.shipping_address ? sql.json(body.shipping_address as never) : null},
+         ${cart.id}, ${payments.id}, ${sql.json(snapshot as never)}, ${sql.json(totalsSnapshot as never)},
+         ${body.email}, ${!hosted && body.shipping_address ? sql.json(body.shipping_address as never) : null},
          ${shippingSelection ? sql.json(shippingSelection as never) : null},
          ${sql.array(appliedIds)}::uuid[], ${`${ttlMinutes} minutes`}::interval) as id`;
     const [session] = await sql<{ id: string; expires_at: Date }[]>`
@@ -393,7 +464,9 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
         currency: cart.currency,
         amount_total: charge,
         email: body.email,
+        ...(discountRequested ? { discount_mode: 'stripe_hosted' as const } : {}),
         lines: plan.lines.map((l, i) => ({
+          ...(discountRequested && lines[i] ? { line_id: lines[i].cart_item_id } : {}),
           title:
             depositNow !== null && l.product_type === 'service'
               ? `Anticipo · ${l.title}`
@@ -407,7 +480,10 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
               : l.total_amount,
           ...(l.image_url ? { image_url: l.image_url } : {}),
         })),
-        shipping_amount: plan.totals.shipping_amount - plan.totals.shipping_discount_amount,
+        shipping_amount: hosted
+          ? (hosted.provider.options[0]?.amount ?? 0)
+          : plan.totals.shipping_amount - plan.totals.shipping_discount_amount,
+        ...(hosted ? { hosted_shipping: hosted.provider } : {}),
         success_url: withCheckoutParam(body.success_url, session.id),
         cancel_url: body.cancel_url,
         expires_at: session.expires_at,
@@ -443,13 +519,31 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
 
   register(app, deps, options, routes.storefrontStore, async ({ storeId }) => {
     const store = await loadStore(sql, storeId);
+    const hosted = store.settings.checkout?.stripe_hosted_shipping;
+    const discounts = store.settings.checkout?.stripe_hosted_discounts;
+    const payments = hosted || discounts ? await deps.payments(storeId) : null;
     return {
       name: store.name,
       logo_url: store.logo_url,
       currency: store.default_currency,
       locale: store.default_locale,
       contact_email: store.contact_email,
-      checkout: { required_consent: requiredConsentOf(store.settings) },
+      checkout: {
+        required_consent: requiredConsentOf(store.settings),
+        ...(discounts &&
+        discounts.currency === store.default_currency &&
+        hostedDiscountTaxSupported(store.tax) &&
+        payments?.id === 'stripe' &&
+        payments.retrieveCheckoutDiscounts
+          ? { discount_mode: 'stripe_hosted' as const }
+          : {}),
+        ...(hosted &&
+        hosted.currency === store.default_currency &&
+        payments?.id === 'stripe' &&
+        payments.retrieveShippingRate
+          ? { shipping_mode: 'stripe_hosted' as const }
+          : {}),
+      },
     };
   });
 

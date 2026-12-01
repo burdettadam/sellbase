@@ -2,15 +2,16 @@
 
 /*
  * Sellbase · checkout
- * Email, shipping address (only when something ships), shipping option and order summary,
- * then redirects to the payment provider. The order is created by the payment webhook,
- * never by this page. `successPath` must exist (e.g. /gracias) and should call
+ * Email, consent, shipping and order summary, then redirects to the payment provider.
+ * Configured Stripe-hosted shipping collects the address and delivery choice on Stripe.
+ * Eligible full-payment carts can also enter provider-managed promo codes on Stripe.
+ * The order is created by the payment webhook, never by this page. `successPath` must exist (e.g. /gracias) and should call
  * `useCart().clear()`.
  * AI: restyle and reorder fields freely; keep the fields the API requires (email, and the
- * address + shipping option when `cart.requires_shipping`). Services with a deposit offer
- * "pay deposit / pay total" (pay_mode).
+ * address + shipping option for merchant shipping). Services with a deposit offer
+ * "pay deposit / pay total" (pay_mode); deposits keep the merchant shipping flow.
  */
-import { useCart, useCheckout, useShippingRates, type Address } from '@sellbase/react';
+import { useCart, useCheckout, useSellbase, useShippingRates, type Address } from '@sellbase/react';
 import { useEffect, useState, type FormEvent } from 'react';
 
 const input = 'w-full rounded-md border border-[var(--sb-border)] bg-[var(--sb-bg)] px-3 py-2';
@@ -26,6 +27,10 @@ export function Checkout({
 }) {
   const cart = useCart();
   const checkout = useCheckout();
+  const { sellbase } = useSellbase();
+  const [store, setStore] = useState<Awaited<ReturnType<typeof sellbase.store.get>> | null>(null);
+  const [storeLoading, setStoreLoading] = useState(true);
+  const [consent, setConsent] = useState(false);
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState<Address>({
     first_name: '',
@@ -39,41 +44,111 @@ export function Checkout({
   const [rateId, setRateId] = useState<string | null>(null);
   const [payMode, setPayMode] = useState<'full' | 'deposit'>('full');
 
+  useEffect(() => {
+    let active = true;
+    setStoreLoading(true);
+    void sellbase.store
+      .get()
+      .then((info) => {
+        if (active) setStore(info);
+      })
+      .catch(() => {
+        if (active) setStore(null);
+      })
+      .finally(() => {
+        if (active) setStoreLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sellbase]);
+
+  const requiredConsent = store?.checkout.required_consent ?? null;
+  useEffect(() => setConsent(false), [requiredConsent]);
   const needsShipping = Boolean(cart.cart?.requires_shipping);
+  const hostedShipping =
+    needsShipping &&
+    store?.checkout.shipping_mode === 'stripe_hosted' &&
+    cart.cart?.currency === store.currency &&
+    payMode === 'full';
+  const merchantShipping = needsShipping && !hostedShipping;
+  const stripeDiscountsAvailable =
+    store?.checkout.discount_mode === 'stripe_hosted' &&
+    cart.cart?.discount_mode === 'stripe_hosted' &&
+    cart.cart.currency === store.currency;
+  const hostedDiscounts = stripeDiscountsAvailable && payMode === 'full';
+  const hostedPricing = hostedShipping || hostedDiscounts;
   const addressReady = Boolean(
     address.line1 && address.city && address.postal_code && address.country,
   );
 
   // Re-quote shipping only when the address settles, not on every keystroke.
   useEffect(() => {
+    if (hostedShipping) {
+      setQuotedAddress(undefined);
+      return;
+    }
     const t = setTimeout(() => setQuotedAddress(addressReady ? address : undefined), 500);
     return () => clearTimeout(t);
-  }, [address, addressReady]);
+  }, [address, addressReady, hostedShipping]);
 
-  const rates = useShippingRates(needsShipping ? cart.token : null, quotedAddress);
+  const rates = useShippingRates(
+    merchantShipping && !storeLoading ? cart.token : null,
+    quotedAddress,
+  );
   const options = rates.data?.rates ?? [];
   const rate = options.find((r) => r.id === rateId) ?? null;
   useEffect(() => {
-    if (!rateId && options[0]) setRateId(options[0].id);
+    if (!options.some((option) => option.id === rateId)) setRateId(options[0]?.id ?? null);
   }, [options, rateId]);
 
-  if (cart.isLoading) return <p aria-busy="true">Cargando…</p>;
+  if (cart.isLoading || storeLoading) return <p aria-busy="true">Cargando…</p>;
   if (!cart.cart || cart.cart.items.length === 0) return <p>Tu carrito está vacío.</p>;
-  const totals = cart.cart.totals;
-  const shippingAmount = needsShipping ? (rate?.amount ?? 0) : 0;
-  const addressRequired = needsShipping && (rate?.requires_address ?? true);
+  const cartTotals = cart.cart.totals;
+  const depositAmount = cartTotals.deposit_amount;
+  const addressRequired = merchantShipping && (rate?.requires_address ?? true);
+  const quoteMatches =
+    !addressRequired ||
+    Boolean(quotedAddress && JSON.stringify(quotedAddress) === JSON.stringify(address));
+  const quotePending =
+    merchantShipping && (rates.isFetching || cart.isUpdating || (addressReady && !quoteMatches));
+  const quotedTotals =
+    merchantShipping &&
+    !quotePending &&
+    !rates.isError &&
+    quoteMatches &&
+    rate?.currency === cart.cart.currency &&
+    rate.totals?.currency === cart.cart.currency
+      ? rate.totals
+      : undefined;
+  const totals = quotedTotals ?? cartTotals;
+  const awaitingTotals = merchantShipping && !quotedTotals;
+  const shippingAmount = quotedTotals?.shipping_amount ?? rate?.amount;
+  const merchantReady =
+    !merchantShipping ||
+    Boolean(
+      rate &&
+      rate.currency === cart.cart.currency &&
+      !rates.isError &&
+      !quotePending &&
+      (!addressRequired || (addressReady && quoteMatches)),
+    );
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!cart.token) return;
+    if (!cart.token || checkout.isPending || (requiredConsent && !consent) || !merchantReady)
+      return;
     const origin = window.location.origin;
     await checkout
       .start({
         cart_token: cart.token,
         email,
-        ...(needsShipping && rateId ? { shipping_rate_id: rateId } : {}),
+        ...(hostedShipping ? { shipping_mode: 'stripe_hosted' as const } : {}),
+        ...(hostedDiscounts ? { discount_mode: 'stripe_hosted' as const } : {}),
+        ...(merchantShipping && rateId ? { shipping_rate_id: rateId } : {}),
         ...(addressRequired ? { shipping_address: address } : {}),
         ...(payMode === 'deposit' ? { pay_mode: 'deposit' as const } : {}),
+        ...(requiredConsent ? { consents: [requiredConsent] } : {}),
         success_url: `${origin}${successPath}`,
         cancel_url: `${origin}${cancelPath}`,
       })
@@ -111,7 +186,21 @@ export function Checkout({
           </label>
         </section>
 
-        {needsShipping && (
+        {hostedShipping && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-lg font-semibold">Envío</h2>
+            <p className="text-sm">Elige la entrega e ingresa tu dirección en Stripe.</p>
+          </section>
+        )}
+
+        {hostedDiscounts && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-lg font-semibold">Códigos promocionales</h2>
+            <p className="text-sm">Ingresa un código promocional en Stripe.</p>
+          </section>
+        )}
+
+        {merchantShipping && (
           <section className="flex flex-col gap-3">
             <h2 className="text-lg font-semibold">Envío</h2>
             {options.length > 0 && (
@@ -193,31 +282,73 @@ export function Checkout({
           {needsShipping && (
             <div className="flex justify-between">
               <dt>Envío</dt>
-              <dd>{rate ? (shippingAmount ? cart.format(shippingAmount) : 'Gratis') : '—'}</dd>
+              <dd>
+                {hostedShipping
+                  ? 'Se elige en Stripe'
+                  : quotePending
+                    ? 'Actualizando…'
+                    : rate?.currency === cart.cart.currency && shippingAmount !== undefined
+                      ? shippingAmount
+                        ? cart.format(shippingAmount)
+                        : 'Gratis'
+                      : '—'}
+              </dd>
             </div>
           )}
           <div className="flex justify-between text-base font-semibold">
-            <dt>Total</dt>
+            <dt>
+              {hostedPricing
+                ? 'Importe provisional'
+                : merchantShipping
+                  ? 'Total estimado'
+                  : 'Total'}
+            </dt>
             <dd data-testid="checkout-total">
-              {cart.format(totals.total_amount + shippingAmount)}
+              {quotePending
+                ? 'Actualizando…'
+                : awaitingTotals
+                  ? 'Se confirma al pagar'
+                  : cart.format(totals.total_amount)}
             </dd>
           </div>
-          {totals.tax_amount > 0 && totals.tax_mode === 'inclusive' && (
+          {(totals.tax_amount > 0 || awaitingTotals || quotePending) && (
             <div className="flex justify-between text-xs text-[var(--sb-muted)]">
-              <dt>Impuestos</dt>
-              <dd>Incluidos</dd>
+              <dt>
+                {hostedPricing
+                  ? 'Impuestos estimados'
+                  : totals.tax_mode === 'inclusive'
+                    ? 'Impuestos incluidos'
+                    : 'Impuestos'}
+              </dt>
+              <dd>
+                {quotePending
+                  ? 'Actualizando…'
+                  : awaitingTotals
+                    ? 'Se confirma al pagar'
+                    : cart.format(totals.tax_amount)}
+              </dd>
             </div>
           )}
-          {payMode === 'deposit' && totals.deposit_amount !== null && (
+          {payMode === 'deposit' && depositAmount !== null && (
             <div className="flex justify-between font-semibold text-[var(--sb-primary)]">
               <dt>Pagas hoy</dt>
               <dd data-testid="checkout-due-now">
-                {cart.format(totals.deposit_amount + shippingAmount)}
+                {merchantShipping ? 'Se confirma al pagar' : cart.format(depositAmount)}
               </dd>
             </div>
           )}
         </dl>
-        {totals.deposit_amount !== null && (
+        {hostedPricing && (
+          <p className="text-sm text-[var(--sb-muted)]">
+            Revisa el total final en Stripe antes de confirmar el pago.
+          </p>
+        )}
+        {awaitingTotals && !quotePending && (
+          <p className="text-sm text-[var(--sb-muted)]">
+            Los impuestos y el total finales se confirman antes del pago.
+          </p>
+        )}
+        {depositAmount !== null && (
           <fieldset className="flex flex-col gap-2 text-sm">
             <legend className="mb-1 font-medium">¿Cómo quieres pagar?</legend>
             <label className="flex items-center gap-2">
@@ -227,7 +358,9 @@ export function Checkout({
                 checked={payMode === 'deposit'}
                 onChange={() => setPayMode('deposit')}
               />
-              Anticipo de {cart.format(totals.deposit_amount)} (el resto después)
+              {merchantShipping
+                ? 'Anticipo (importe final al pagar)'
+                : `Anticipo de ${cart.format(depositAmount)} (el resto después)`}
             </label>
             <label className="flex items-center gap-2">
               <input
@@ -236,9 +369,30 @@ export function Checkout({
                 checked={payMode === 'full'}
                 onChange={() => setPayMode('full')}
               />
-              Total ({cart.format(totals.total_amount + shippingAmount)})
+              {hostedPricing
+                ? 'Total (importe final en Stripe)'
+                : awaitingTotals || quotePending
+                  ? 'Total (importe final al pagar)'
+                  : `Total (${cart.format(totals.total_amount)})`}
             </label>
           </fieldset>
+        )}
+        {stripeDiscountsAvailable && depositAmount !== null && (
+          <p className="text-sm text-[var(--sb-muted)]">
+            Los códigos promocionales de Stripe solo se aplican al pagar el total; los anticipos
+            conservan los descuentos de la tienda.
+          </p>
+        )}
+        {requiredConsent && (
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              required
+              checked={consent}
+              onChange={(e) => setConsent(e.target.checked)}
+            />
+            {requiredConsent}
+          </label>
         )}
         {checkout.error && (
           <p role="alert" className="text-sm text-[var(--sb-danger)]">
@@ -247,10 +401,14 @@ export function Checkout({
         )}
         <button
           type="submit"
-          disabled={checkout.isPending || (needsShipping && !rateId)}
+          disabled={checkout.isPending || (Boolean(requiredConsent) && !consent) || !merchantReady}
           className="rounded-[var(--sb-radius)] bg-[var(--sb-primary)] py-3 font-medium text-[var(--sb-primary-fg)] disabled:opacity-50"
         >
-          {checkout.isPending ? 'Redirigiendo al pago…' : 'Pagar'}
+          {checkout.isPending
+            ? 'Redirigiendo al pago…'
+            : hostedPricing
+              ? 'Continuar a Stripe'
+              : 'Pagar'}
         </button>
         <p className="text-center text-xs text-[var(--sb-muted)]">
           Pago seguro. Tu pedido se confirma al completar el pago.

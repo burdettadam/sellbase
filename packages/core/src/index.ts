@@ -6,6 +6,8 @@ export * from './state.js';
 export * from './schemas/index.js';
 export * from './adapters.js';
 export * from './checkout.js';
+export * from './hosted-shipping.js';
+export * from './hosted-discounts.js';
 export * from './api/contracts.js';
 export * from './api/openapi.js';
 export * from './availability.js';

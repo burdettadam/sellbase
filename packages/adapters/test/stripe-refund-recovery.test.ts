@@ -132,13 +132,25 @@ describe('Stripe bound refund creation', () => {
       id: OPERATION.provider_account_id,
       mode: 'test',
     });
-    expect(network.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    const transportSignal = network.mock.calls[0]?.[1]?.signal;
+    expect(transportSignal).toBeInstanceOf(AbortSignal);
+    // The SDK combines caller cancellation with its own request-timeout signal.
+    controller.abort();
+    expect(transportSignal?.aborted).toBe(true);
     const unverified = stripePayments({ secretKey: TEST_KEY, fetch: network });
     await expect(unverified.refund(refundRequest())).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
     });
     expect(network).toHaveBeenCalledTimes(1);
-    await expect(adapter.refund(refundRequest())).resolves.toEqual({
+    await expect(
+      adapter.refund(
+        refundRequest({
+          refund_id: OPERATION.refund_id,
+          store_id: OPERATION.store_id,
+          notify_customer: false,
+        }),
+      ),
+    ).resolves.toEqual({
       provider_refund_id: REFUND_ID,
       status: 'succeeded',
     });
@@ -147,6 +159,7 @@ describe('Stripe bound refund creation', () => {
     const body = new URLSearchParams(String(init?.body));
     expect(body.get('payment_intent')).toBe(OPERATION.provider_payment_id);
     expect(body.get('amount')).toBe(String(OPERATION.amount));
+    expect(body.get('metadata[sellbase_notify_customer]')).toBe('false');
     for (const [key, value] of Object.entries(metadata()))
       expect(body.get(`metadata[${key}]`)).toBe(value);
     expect(new Headers(init?.headers).get('idempotency-key')).toBe(`refund-${OPERATION.refund_id}`);
@@ -193,6 +206,14 @@ describe('Stripe bound refund creation', () => {
     { name: 'a different mode', changes: { operation: { ...OPERATION, provider_mode: 'live' } } },
     { name: 'a different outer payment', changes: { provider_payment_id: 'pi_SyntheticPaymentB' } },
     { name: 'a different outer amount', changes: { amount: OPERATION.amount + 1 } },
+    {
+      name: 'a different outer refund claim',
+      changes: { refund_id: '00000000-0000-4000-8000-000000000099' },
+    },
+    {
+      name: 'a different outer store claim',
+      changes: { store_id: '00000000-0000-4000-8000-000000000099' },
+    },
     {
       name: 'a different idempotency key',
       changes: { idempotency_key: 'synthetic-incorrect-key' },

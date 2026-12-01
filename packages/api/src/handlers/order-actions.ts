@@ -13,8 +13,8 @@ import { notFound } from '../errors.js';
 import { refreshOrderStatus } from '../fulfillment.js';
 import { register, type AppOptions, type RequestIdentity } from '../http.js';
 import { kickJobs } from '../jobs.js';
-import { refundProviderContext, settleRefund } from '../refund-reconciliation.js';
 import { loadOrderDetail } from './orders.js';
+import { refundProviderContext, settleRefund } from '../refund-reconciliation.js';
 
 interface OrderRow {
   id: string;
@@ -255,6 +255,9 @@ export async function refundOrder(
       reason,
       idempotency_key: `refund-${prepared.operation.refund_id}`,
       operation: prepared.operation,
+      refund_id: prepared.operation.refund_id,
+      store_id: storeId,
+      notify_customer: notify,
     });
   } catch {
     throw sellbaseError(
