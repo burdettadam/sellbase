@@ -36,7 +36,10 @@ export type TaxSettings = z.infer<typeof taxSettings>;
 
 /** Predetermined delivery choices; destination-dependent rates keep merchant shipping. */
 export const stripeHostedShippingSettings = z.object({
-  allowed_countries: z.array(countryCode).min(1).max(250)
+  currency,
+  // Initial rollout: the existing order Address requires city and postal code.
+  // Add countries only with country-aware address validation and hosted QA proof.
+  allowed_countries: z.array(z.literal('US')).min(1).max(1)
     .refine((values) => new Set(values).size === values.length, 'Countries must be unique.'),
   options: z.array(z.object({
     id: z.string().min(1).max(80).regex(/^[a-zA-Z0-9_-]+$/),

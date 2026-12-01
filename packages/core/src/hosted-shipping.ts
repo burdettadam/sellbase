@@ -68,6 +68,10 @@ export function planHostedShipping(
   provider: HostedShippingForProvider;
 } {
   const settings = stripeHostedShippingSettings.parse(rawSettings);
+  if (settings.currency !== input.currency) {
+    throw sellbaseError('CURRENCY_MISMATCH', 'Hosted delivery rates use another currency.',
+      'Use merchant shipping or configure fixed rates for the checkout currency.');
+  }
   const base = planCheckout({ ...input, shipping_amount: 0 });
   if (!base.requires_shipping) {
     throw sellbaseError('VALIDATION_ERROR', 'This cart does not need hosted shipping.',
@@ -130,7 +134,8 @@ export function verifyHostedShipping(input: {
   );
   if (!evidence || !rate) throw invalid();
   const selected = context.options.find((option) => option.id === rate.option_id);
-  if (!selected || rate.store_id !== input.store_id ||
+  if (!selected || evidence.store_id !== input.store_id ||
+    evidence.checkout_session_id !== input.checkout_session_id || rate.store_id !== input.store_id ||
     rate.checkout_session_id !== input.checkout_session_id ||
     rate.provider_rate_id !== evidence.provider_rate_id ||
     rate.currency !== input.currency || selected.totals.currency !== input.currency ||

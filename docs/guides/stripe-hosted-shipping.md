@@ -11,6 +11,7 @@ Use the authenticated store settings API/MCP with settings:write. These amounts 
   "settings": {
     "checkout": {
       "stripe_hosted_shipping": {
+        "currency": "USD",
         "allowed_countries": ["US"],
         "options": [
           {"id": "standard", "label": "Standard delivery", "amount": 500},
@@ -22,7 +23,7 @@ Use the authenticated store settings API/MCP with settings:write. These amounts 
 }
 ~~~
 
-Each choice must apply to every allowed country. Use merchant shipping for destination-dependent prices, pickup without an address, or carrier quotes. Configure only shipping countries that Stripe supports.
+The initial opt-in accepts US delivery only. The existing order address schema requires a city and postal code; broader destinations require country-aware validation and separate hosted acceptance before being added. Each choice is bound to the configured currency. Carts using another currency retain merchant shipping. Use merchant shipping for destination-dependent prices, pickup without an address, or carrier quotes.
 
 GET /storefront/store exposes checkout.shipping_mode = stripe_hosted only when configuration and a capable Stripe adapter exist. Updated React and web-component checkouts send shipping_mode = stripe_hosted for a shipping cart with full payment. A custom storefront can send that field with email, cart_token, success_url and cancel_url. Do not present a provisional cart amount as the final delivered price: the buyer chooses delivery and sees the final amount on Stripe.
 
