@@ -6,6 +6,7 @@ import { kickJobs } from './jobs.js';
 import { completeLiveCheck } from './stripe-live.js';
 import { recordCheckoutProviderState } from './checkout-lifecycle.js';
 import { recordIssuedOrderPayment } from './order-payment-links.js';
+import { prepareProviderRefund, recordProviderRefund } from './refund-provider-events.js';
 
 /**
  * Payment provider webhooks (SPEC §8 step 3). Signature first, then the event id is
@@ -46,6 +47,10 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         );
       });
       const normalized = adapter.mapEvent(event);
+      const refund =
+        normalized?.type === 'refund.updated'
+          ? await prepareProviderRefund(deps, storeId, provider, adapter, normalized)
+          : null;
 
       const outcome = await deps.sql.begin(async (tx) => {
         const fresh = await tx`
@@ -78,6 +83,10 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
           });
         }
         switch (normalized.type) {
+          case 'refund.updated':
+            return refund
+              ? recordProviderRefund(tx, storeId, provider, refund, event.id)
+              : 'ignored';
           case 'checkout.paid':
             await tx`select sellbase.place_order_from_checkout(${normalized.checkout_session_id}, ${tx.json(
               {
@@ -106,7 +115,12 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         }
       });
       // Deliver files and send the confirmation right away; pg_cron retries if this fails.
-      if (outcome === 'order_placed' || outcome === 'balance_recorded') kickJobs(deps);
+      if (
+        outcome === 'order_placed' ||
+        outcome === 'balance_recorded' ||
+        outcome === 'refund_recorded'
+      )
+        kickJobs(deps);
       // A receipt may have committed before the live-check claim. Revisit duplicates
       // so unclaimed work recovers; the claim prevents another provider refund attempt.
       if (

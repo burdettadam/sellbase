@@ -65,7 +65,27 @@ export interface ProviderEvent {
   livemode?: boolean;
 }
 
+/** Verified current provider state; metadata can bind a claim, never select an order. */
+export interface ProviderRefund {
+  provider_refund_id: string;
+  provider_payment_id: string;
+  amount: number;
+  currency: string;
+  status: 'pending' | 'succeeded' | 'failed';
+  refund_id?: string;
+  store_id?: string;
+  /** Store marker on an expanded payment, used only to detect not-yet-recorded payments. */
+  payment_store_id?: string;
+  notify_customer?: boolean;
+}
+
+export type NormalizedRefundEvent = ProviderRefund & {
+  type: 'refund.updated';
+  provider_event_id: string;
+};
+
 export type NormalizedPaymentEvent =
+  | NormalizedRefundEvent
   | {
       type: 'checkout.paid';
       provider_event_id: string;
@@ -142,6 +162,10 @@ export const MIN_CHARGE: Record<string, number> = {
 };
 
 export interface RefundRequest {
+  /** Optional durable Sellbase claim identity sent as provider metadata. */
+  refund_id?: string;
+  store_id?: string;
+  notify_customer?: boolean;
   provider_payment_id: string;
   amount: number;
   reason: string;
@@ -180,6 +204,8 @@ export interface PaymentsAdapter {
   verifyWebhook(req: Request, secret: string): Promise<ProviderEvent>;
   mapEvent(evt: ProviderEvent): NormalizedPaymentEvent | null;
   refund(input: RefundRequest): Promise<RefundResult>;
+  /** Reads the current financial outcome; it must never initiate another refund. */
+  retrieveRefund?(provider_refund_id: string): Promise<ProviderRefund>;
   /**
    * Test mode only: charges a provider test card server-side so `test_purchase` can run a
    * real payment without a browser. Must refuse with live credentials.
