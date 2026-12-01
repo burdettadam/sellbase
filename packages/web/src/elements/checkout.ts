@@ -29,6 +29,7 @@ export class SellbaseCheckout extends SellbaseElement {
   private consent = false;
   private requiredConsent: string | null = null;
   private shippingMode: 'merchant' | 'stripe_hosted' = 'merchant';
+  private storeCurrency: string | null = null;
   private storeLoading = true;
   private sending = false;
   private error: string | null = null;
@@ -53,6 +54,7 @@ export class SellbaseCheckout extends SellbaseElement {
         .then((info) => {
           this.requiredConsent = info.checkout.required_consent;
           this.shippingMode = info.checkout.shipping_mode ?? 'merchant';
+          this.storeCurrency = info.currency;
         })
         .catch(() => undefined),
     ]);
@@ -71,6 +73,7 @@ export class SellbaseCheckout extends SellbaseElement {
     return (
       Boolean(state.cart?.requires_shipping) &&
       this.shippingMode === 'stripe_hosted' &&
+      state.cart?.currency === this.storeCurrency &&
       this.payMode === 'full'
     );
   }

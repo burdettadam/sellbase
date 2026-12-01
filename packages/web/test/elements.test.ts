@@ -5,6 +5,7 @@ import { resetStore } from '../src/store.js';
 /** In-memory storefront API: two products, carts by token. */
 let requiredConsent: string | null = null;
 let shippingMode: 'merchant' | 'stripe_hosted' | undefined;
+let storeCurrency = 'MXN';
 let requiresShipping = true;
 let depositAmount: number | null = null;
 
@@ -164,7 +165,7 @@ function fakeApi() {
       return json({
         name: 'Tienda de prueba',
         logo_url: null,
-        currency: 'MXN',
+        currency: storeCurrency,
         locale: 'es',
         contact_email: null,
         checkout: {
@@ -234,6 +235,7 @@ beforeAll(() => {
 beforeEach(() => {
   requiredConsent = null;
   shippingMode = undefined;
+  storeCurrency = 'MXN';
   requiresShipping = true;
   depositAmount = null;
   configure({ url: 'https://p.test/functions/v1/sellbase-api', anonKey: 'anon', locale: 'es' });
@@ -495,6 +497,37 @@ describe('Stripe-hosted shipping checkout', () => {
       shipping_address: { line1: 'Test Street 1', postal_code: '12345', country: 'MX' },
     });
     expect(api.checkouts[0]).not.toHaveProperty('shipping_mode');
+  });
+
+  it('keeps merchant shipping when cart and configured store currencies differ', async () => {
+    shippingMode = 'stripe_hosted';
+    storeCurrency = 'USD'; // The fixture cart and its merchant quote remain MXN.
+    const assign = stubRedirect();
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    const root = shadow('sellbase-checkout');
+    expect(shippingCalls()).toHaveLength(1);
+    expect(root.querySelector('[name="line1"]')?.hasAttribute('required')).toBe(true);
+    expect(root.querySelector('[name="rate"]')).not.toBeNull();
+    expect(root.textContent).toContain('Envío estándar');
+    expect(root.textContent).not.toContain('Importe provisional');
+    expect(root.textContent).not.toContain('Elige la entrega e ingresa tu dirección en Stripe.');
+
+    setInput(root, 'email', 'currency@test.dev');
+    setInput(root, 'first_name', 'Test');
+    setInput(root, 'line1', 'Test Street 1');
+    setInput(root, 'city', 'Test City');
+    setInput(root, 'postal_code', '12345');
+    submit(root);
+    await settle();
+    expect(api.checkouts).toHaveLength(1);
+    expect(api.checkouts[0]).toMatchObject({
+      shipping_rate_id: 'manual:flat',
+      shipping_address: { line1: 'Test Street 1', postal_code: '12345', country: 'MX' },
+    });
+    expect(api.checkouts[0]).not.toHaveProperty('shipping_mode');
+    expect(assign).toHaveBeenCalledWith('https://checkout.stripe.test/x');
   });
 
   it('does not request hosted shipping for a cart without delivery', async () => {

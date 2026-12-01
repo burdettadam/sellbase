@@ -72,7 +72,10 @@ export function Checkout({
   useEffect(() => setConsent(false), [requiredConsent]);
   const needsShipping = Boolean(cart.cart?.requires_shipping);
   const hostedShipping =
-    needsShipping && store?.checkout.shipping_mode === 'stripe_hosted' && payMode === 'full';
+    needsShipping &&
+    store?.checkout.shipping_mode === 'stripe_hosted' &&
+    cart.cart?.currency === store.currency &&
+    payMode === 'full';
   const merchantShipping = needsShipping && !hostedShipping;
   const addressReady = Boolean(
     address.line1 && address.city && address.postal_code && address.country,

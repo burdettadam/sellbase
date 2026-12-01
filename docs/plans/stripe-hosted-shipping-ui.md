@@ -8,8 +8,8 @@ Add the opt-in hosted shipping path to the copied React checkout, its matching N
 
 - `GET /storefront/store` exposes optional `checkout.shipping_mode`: `merchant` or `stripe_hosted`. Missing means the existing merchant flow.
 - `POST /storefront/checkout` accepts optional `shipping_mode` with the same values. New clients send `stripe_hosted` explicitly only for a cart that requires shipping and uses full payment.
-- Deposits always retain merchant shipping. Non-shipping carts do not request hosted shipping.
-- The API advertises hosted mode only when the Stripe provider and a valid hosted-shipping configuration are available. It validates the request independently.
+- Deposits and carts whose currency differs from the public store currency retain merchant shipping. Non-shipping carts do not request hosted shipping.
+- The API advertises hosted mode only when the Stripe provider and a valid hosted-shipping configuration bound to the store currency are available. Clients additionally require cart.currency to equal store.currency. The API validates the requested currency independently against its frozen rate configuration.
 
 ## Implementation
 
@@ -22,7 +22,7 @@ Add the opt-in hosted shipping path to the copied React checkout, its matching N
 
 ## Verification
 
-Add focused web-element tests for both locales, contact/consent gating, omitted local shipping fields/quote requests, explicit hosted request payload, provisional totals, deposit fallback and mode switching, non-shipping carts, and absent/merchant mode compatibility.
+Add focused web-element tests for both locales, contact/consent gating, omitted local shipping fields/quote requests, explicit hosted request payload, provisional totals, deposit fallback and mode switching, mismatched-currency merchant fallback, non-shipping carts, and absent/merchant mode compatibility.
 
 Run web tests, affected typechecks/builds and formatting in the existing native workspace after integrating the backend contract. Inspect the React checkout in the native app or browser for hosted full payment, deposit fallback and consent. No Stripe payment, email, production setting or paid capability is changed by these client tests.
 
