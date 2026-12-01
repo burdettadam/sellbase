@@ -72,7 +72,7 @@ async function paymentForRefund(
 async function refundsForPayment(sql: Sql | TransactionSql, paymentId: string) {
   return sql<RefundRow[]>`
     select id, payment_id, amount, reason, status, provider_refund_id,
-           updated_at::text as revision
+           xmin::text || ':' || ctid::text as revision
       from sellbase.refunds where payment_id = ${paymentId} order by id`;
 }
 
@@ -173,11 +173,15 @@ export async function applyRefundState(
     throw invalid('The refund is already bound to a different provider refund.');
   }
   const changed = Boolean(options.created) || refund.status !== next.status;
-  if (!changed && refund.provider_refund_id === next.provider_refund_id) return 'refund_unchanged';
+  const unchanged = !changed && refund.provider_refund_id === next.provider_refund_id;
+  // Even an authoritative observation with no financial change supersedes older
+  // in-flight reads. UPDATE advances the xmin/ctid tuple fence independently of
+  // the updated_at trigger's transaction-start timestamp.
   await tx`
     update sellbase.refunds
        set status = ${next.status}, provider_refund_id = ${next.provider_refund_id}
      where id = ${refund.id} and store_id = ${order.store_id}`;
+  if (unchanged) return 'refund_unchanged';
 
   const [totals] = await tx<{ refunded: number }[]>`
     select coalesce(sum(r.amount), 0)::bigint as refunded
@@ -314,7 +318,7 @@ export async function recordProviderRefund(
       values (${storeId}, ${payment.id}, ${current.amount}, 'Stripe Dashboard refund',
               ${current.provider_refund_id}, 'pending')
       returning id, payment_id, amount, reason, status, provider_refund_id,
-                updated_at::text as revision`;
+                xmin::text || ':' || ctid::text as revision`;
     if (!created) throw new Error('Refund insert returned no row');
     refund = created;
   }
