@@ -75,6 +75,10 @@ export const stripeHostedShippingSettings = z.object({
 });
 export type StripeHostedShippingSettings = z.infer<typeof stripeHostedShippingSettings>;
 
+/** Opt-in authority for eligible promotion codes from the connected Stripe account. */
+export const stripeHostedDiscountSettings = z.object({ currency });
+export type StripeHostedDiscountSettings = z.infer<typeof stripeHostedDiscountSettings>;
+
 const checkoutSettings = z
   .object({
     required_consent: z
@@ -88,6 +92,10 @@ const checkoutSettings = z
       .nullable()
       .optional()
       .describe('Opt-in Stripe address and fixed delivery selection. Omit or set null to disable.'),
+    stripe_hosted_discounts: stripeHostedDiscountSettings
+      .nullable()
+      .optional()
+      .describe('Opt in to eligible promotion codes from the connected Stripe account for supported full-payment carts. Omit or set null to retain merchant discounts.'),
   })
   .loose();
 
@@ -186,3 +194,4 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 export const webhookEvent = z.enum(WEBHOOK_EVENTS);
 export type WebhookEvent = z.infer<typeof webhookEvent>;
+

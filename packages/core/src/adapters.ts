@@ -9,6 +9,8 @@ import type { Address, PaymentMethod } from './schemas/index.js';
 // ── Payments ─────────────────────────────────────────────────────────────────
 
 export interface CheckoutLineForProvider {
+  /** Stable cart-line binding for opt-in provider discount reconciliation. */
+  line_id?: string;
   title: string;
   quantity: number;
   /** Final per-line total after discounts, in minor units. */
@@ -44,6 +46,44 @@ export interface ProviderShippingRate {
   option_id: string;
 }
 
+/** Monetary evidence from the signed Checkout Session, before any provider reads. */
+export interface CheckoutDiscountEvidence {
+  store_id: string;
+  checkout_session_id: string;
+  line_amount: number;
+  discount_amount: number;
+  shipping_amount: number;
+  tax_amount: number;
+}
+
+export interface ProviderCheckoutDiscount {
+  discount_id: string;
+  coupon_id: string;
+  promotion_code_id: string | null;
+}
+
+export interface ProviderCheckoutDiscountLine {
+  provider_line_id: string;
+  line_id: string;
+  store_id: string;
+  checkout_session_id: string;
+  currency: string;
+  quantity: number;
+  subtotal_amount: number;
+  discount_amount: number;
+  tax_amount: number;
+  total_amount: number;
+}
+
+/** Complete current provider allocation; the API binds it to its immutable context. */
+export interface ProviderCheckoutDiscounts extends CheckoutDiscountEvidence {
+  provider_session_id: string;
+  currency: string;
+  amount: number;
+  discounts: ProviderCheckoutDiscount[];
+  lines: ProviderCheckoutDiscountLine[];
+}
+
 export interface CreateCheckoutInput {
   /** Sellbase checkout session, or null for a balance payment on an existing order. */
   checkout_session_id: string | null;
@@ -58,6 +98,8 @@ export interface CreateCheckoutInput {
   lines: CheckoutLineForProvider[];
   shipping_amount: number;
   hosted_shipping?: HostedShippingForProvider;
+  /** Explicit connected-account promotion-code authority; never enabled by default. */
+  discount_mode?: 'stripe_hosted';
   success_url: string;
   cancel_url: string;
   /** Target hold expiry. Providers with a longer minimum must confirm cancellation. */
@@ -128,6 +170,7 @@ export type NormalizedPaymentEvent =
       currency: string;
       raw: unknown;
       shipping?: CheckoutShippingEvidence;
+      discounts?: CheckoutDiscountEvidence;
     }
   | {
       type: 'checkout.expired';
@@ -229,6 +272,8 @@ export interface PaymentsAdapter {
   createCheckout(input: CreateCheckoutInput): Promise<CreateCheckoutResult>;
   /** Retrieve the immutable provider rate and its checkout binding; never quote client input. */
   retrieveShippingRate?(provider_rate_id: string): Promise<ProviderShippingRate>;
+  /** Retrieve the complete provider line allocation for an opted-in checkout. */
+  retrieveCheckoutDiscounts?(providerSessionId: string): Promise<ProviderCheckoutDiscounts>;
   /**
    * Confirm a session's state, expiring it if still open. Only `expired` authorizes
    * releasing a hold. Errors (including 404s/timeouts) must never imply expiry.
@@ -330,3 +375,4 @@ export interface NotifyAdapter {
   send(message: NotifyMessage): Promise<{ provider_message_id: string }>;
   test(): Promise<{ ok: boolean; message: string }>;
 }
+

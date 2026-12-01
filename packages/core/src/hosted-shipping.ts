@@ -143,12 +143,15 @@ export function verifyHostedShipping(input: {
   checkout_session_id: string;
   currency: string;
   amount: number;
+  /** Only the joint discount reconciler supplies a frozen opt-in discount. */
+  discount_amount?: number;
   shipping: CheckoutShippingEvidence | undefined;
   rate: ProviderShippingRate | null;
 }) {
   const context = hostedShippingContext.parse(input.context);
   const evidence = input.shipping;
   const rate = input.rate;
+  const discount = input.discount_amount ?? 0;
   const invalid = () =>
     sellbaseError(
       'VALIDATION_ERROR',
@@ -170,10 +173,13 @@ export function verifyHostedShipping(input: {
     evidence.amount !== selected.amount ||
     evidence.line_amount !== context.base_amount ||
     evidence.tax_amount !== 0 ||
-    evidence.discount_amount !== 0 ||
+    evidence.discount_amount !== discount ||
+    !Number.isSafeInteger(discount) ||
+    discount < 0 ||
+    discount > context.base_amount ||
     !Number.isSafeInteger(input.amount) ||
-    input.amount !== selected.totals.total_amount ||
-    input.amount !== context.base_amount + selected.amount
+    input.amount !== selected.totals.total_amount - discount ||
+    input.amount !== context.base_amount - discount + selected.amount
   )
     throw invalid();
   const shippingAddress = address.safeParse(evidence.address);
@@ -196,3 +202,4 @@ export function verifyHostedShipping(input: {
     },
   };
 }
+

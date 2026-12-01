@@ -7,6 +7,7 @@ import { completeLiveCheck } from './stripe-live.js';
 import { recordCheckoutProviderState } from './checkout-lifecycle.js';
 import { recordIssuedOrderPayment } from './order-payment-links.js';
 import { prepareHostedShipping, reconcileHostedShipping } from './hosted-shipping.js';
+import { prepareHostedDiscounts, reconcileHostedDiscounts } from './hosted-discounts.js';
 import { prepareProviderRefund, recordProviderRefund } from './refund-provider-events.js';
 
 /**
@@ -53,7 +54,7 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
       // revisit their separate durable recovery claim.
       if (
         normalized?.type === 'refund.updated' ||
-        (normalized?.type === 'checkout.paid' && normalized.shipping)
+        (normalized?.type === 'checkout.paid' && (normalized.shipping || normalized.discounts))
       ) {
         const seen = await deps.sql`
           select event_id from sellbase.processed_webhooks
@@ -68,6 +69,10 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         normalized?.type === 'refund.updated'
           ? await prepareProviderRefund(deps, storeId, provider, adapter, normalized)
           : null;
+      const discountPricing =
+        normalized?.type === 'checkout.paid'
+          ? await prepareHostedDiscounts(deps, storeId, adapter, normalized)
+          : null;
 
       const outcome = await deps.sql.begin(async (tx) => {
         const fresh = await tx`
@@ -80,9 +85,15 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
              set config = config || ${tx.json({ last_webhook_at: deps.now().toISOString(), ...(event.livemode !== undefined ? { last_webhook_livemode: event.livemode } : {}) } as never)}
            where store_id = ${storeId} and provider = ${provider}`;
         if (!normalized) return 'ignored';
+        const selectedPricing =
+          normalized.type === 'checkout.paid'
+            ? await reconcileHostedDiscounts(tx, storeId, provider, normalized, discountPricing, shippingRate)
+            : null;
         const selectedShipping =
           normalized.type === 'checkout.paid'
-            ? await reconcileHostedShipping(tx, storeId, provider, normalized, shippingRate)
+            ? selectedPricing
+              ? selectedPricing.shipping
+              : await reconcileHostedShipping(tx, storeId, provider, normalized, shippingRate)
             : null;
         if ('checkout_session_id' in normalized) {
           await recordCheckoutProviderState(tx, {
@@ -119,10 +130,13 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
                 raw: normalized.raw,
               } as never,
             )})`;
-            if (selectedShipping) {
+            if (selectedShipping || selectedPricing?.discounts) {
               await tx`
                 update sellbase.orders
-                   set metadata = metadata || ${tx.json({ shipping_selection: selectedShipping } as never)}
+                   set metadata = metadata || ${tx.json({
+                     ...(selectedShipping ? { shipping_selection: selectedShipping } : {}),
+                     ...(selectedPricing?.discounts ? { stripe_discounts: selectedPricing.discounts } : {}),
+                   } as never)}
                  where checkout_session_id = ${normalized.checkout_session_id} and store_id = ${storeId}`;
             }
             return 'order_placed';
@@ -170,3 +184,4 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
 
   return app;
 }
+

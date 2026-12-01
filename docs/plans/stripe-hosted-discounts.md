@@ -22,3 +22,9 @@ Core tests cover allocation, inclusive/zero tax, gross and binding failures, loc
 ## Ownership
 
 Receipt-policy agent owns core DTO/settings/contracts/helpers and API checkout/pricing/webhook coordination and tests. Adapter agent owns Stripe transport/parser/helper and adapter tests. Root coordinates frontend adoption and native validation. All work stays on the reviewed readiness branch; published migrations remain unchanged.
+
+
+## Storefront adoption
+
+The coordinated [UI plan](stripe-hosted-discounts-ui.md) covers store/cart/full-payment/currency gates, provider-hosted code entry, existing-code removal, provisional totals and estimated tax, deposit limitations, and legacy/request regression tests. Cart capability checks the active Stripe adapter as well as pricing eligibility.
+
