@@ -202,4 +202,3 @@ export function verifyHostedShipping(input: {
     },
   };
 }
-

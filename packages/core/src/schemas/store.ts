@@ -95,7 +95,9 @@ const checkoutSettings = z
     stripe_hosted_discounts: stripeHostedDiscountSettings
       .nullable()
       .optional()
-      .describe('Opt in to eligible promotion codes from the connected Stripe account for supported full-payment carts. Omit or set null to retain merchant discounts.'),
+      .describe(
+        'Opt in to eligible promotion codes from the connected Stripe account for supported full-payment carts. Omit or set null to retain merchant discounts.',
+      ),
   })
   .loose();
 
@@ -194,4 +196,3 @@ export const WEBHOOK_EVENTS = [
 ] as const;
 export const webhookEvent = z.enum(WEBHOOK_EVENTS);
 export type WebhookEvent = z.infer<typeof webhookEvent>;
-

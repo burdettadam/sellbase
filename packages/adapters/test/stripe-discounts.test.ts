@@ -133,12 +133,18 @@ function changed(value: unknown, path: string, replacement: unknown): unknown {
 
 describe('Stripe promotion checkout creation', () => {
   it('opts in explicitly and binds each aggregate product while retaining card, shipping and idempotency', async () => {
-    const network = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      id: providerSession,
-      amount_total: 3500,
-      url: 'https://checkout.stripe.com/c/pay/cs_test_promotion',
-    }));
-    const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network, now: () => now });
+    const network = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        id: providerSession,
+        amount_total: 3500,
+        url: 'https://checkout.stripe.com/c/pay/cs_test_promotion',
+      }),
+    );
+    const adapter = stripePayments({
+      secretKey: 'sk_test_fixture_only',
+      fetch: network,
+      now: () => now,
+    });
     await adapter.createCheckout(input);
     expect(network).toHaveBeenCalledOnce();
     const [, init] = network.mock.calls[0] ?? [];
@@ -157,9 +163,15 @@ describe('Stripe promotion checkout creation', () => {
       const prefix = `line_items[${index}]`;
       expect(form.get(`${prefix}[quantity]`)).toBe('1');
       expect(form.get(`${prefix}[price_data][unit_amount]`)).toBe(String(line.total_amount));
-      expect(form.get(`${prefix}[price_data][product_data][metadata][sellbase_line_id]`)).toBe(line.line_id);
-      expect(form.get(`${prefix}[price_data][product_data][metadata][sellbase_store_id]`)).toBe(storeId);
-      expect(form.get(`${prefix}[price_data][product_data][metadata][sellbase_checkout_session_id]`)).toBe(localCheckout);
+      expect(form.get(`${prefix}[price_data][product_data][metadata][sellbase_line_id]`)).toBe(
+        line.line_id,
+      );
+      expect(form.get(`${prefix}[price_data][product_data][metadata][sellbase_store_id]`)).toBe(
+        storeId,
+      );
+      expect(
+        form.get(`${prefix}[price_data][product_data][metadata][sellbase_checkout_session_id]`),
+      ).toBe(localCheckout);
     }
     expect(form.get('line_items[0][price_data][product_data][name]')).toBe('Earrings × 2');
     expect(form.has('line_items[2][quantity]')).toBe(false);
@@ -180,37 +192,53 @@ describe('Stripe promotion checkout creation', () => {
   ])('rejects %s before contacting Stripe', async (_name, path, replacement) => {
     const network = vi.fn<typeof fetch>();
     const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
-    await expect(adapter.createCheckout(
-      changed(input, String(path), replacement) as CreateCheckoutInput,
-    )).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(
+      adapter.createCheckout(changed(input, String(path), replacement) as CreateCheckoutInput),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
     expect(network).not.toHaveBeenCalled();
   });
 
-  it('rejects more than Stripe payment-mode Checkout\'s 100 lines before making a request', async () => {
+  it("rejects more than Stripe payment-mode Checkout's 100 lines before making a request", async () => {
     const network = vi.fn<typeof fetch>();
     const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
     const tooMany = {
       ...input,
       amount_total: 601,
       lines: Array.from({ length: 101 }, (_, index) => ({
-        line_id: `line-${index}`, title: 'Item', quantity: 1, total_amount: 1,
+        line_id: `line-${index}`,
+        title: 'Item',
+        quantity: 1,
+        total_amount: 1,
       })),
     };
-    await expect(adapter.createCheckout(tooMany)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(adapter.createCheckout(tooMany)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
     expect(network).not.toHaveBeenCalled();
   });
 
   it('leaves merchant-calculated checkout without promotion entry or product binding requirements', async () => {
-    const network = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      id: providerSession, amount_total: 3500, url: 'https://checkout.stripe.com/c/pay/cs_test_promotion',
-    }));
-    const { discount_mode: _mode, ...legacy } = input;
-    const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network, now: () => now });
+    const network = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        id: providerSession,
+        amount_total: 3500,
+        url: 'https://checkout.stripe.com/c/pay/cs_test_promotion',
+      }),
+    );
+    const legacy = { ...input };
+    delete legacy.discount_mode;
+    const adapter = stripePayments({
+      secretKey: 'sk_test_fixture_only',
+      fetch: network,
+      now: () => now,
+    });
     await adapter.createCheckout(legacy);
     const form = new URLSearchParams(String(network.mock.calls[0]?.[1]?.body));
     expect(form.has('allow_promotion_codes')).toBe(false);
     expect(form.has('metadata[sellbase_discount_mode]')).toBe(false);
-    expect(form.has('line_items[0][price_data][product_data][metadata][sellbase_line_id]')).toBe(false);
+    expect(form.has('line_items[0][price_data][product_data][metadata][sellbase_line_id]')).toBe(
+      false,
+    );
   });
 });
 
@@ -300,14 +328,19 @@ describe('Stripe complete promotion allocation proof', () => {
       line_amount: 3000,
       amount: 3200,
       discount_amount: 300,
-      discounts: [{
-        discount_id: 'di_promotion',
-        coupon_id: 'SUMMER-2026',
-        promotion_code_id: 'promo_promotion',
-      }],
+      discounts: [
+        {
+          discount_id: 'di_promotion',
+          coupon_id: 'SUMMER-2026',
+          promotion_code_id: 'promo_promotion',
+        },
+      ],
     });
-    expect(result.lines.map((line) => [line.line_id, line.discount_amount, line.total_amount])).toEqual([
-      ['cart-item-b', 100, 900], ['cart-item-a', 200, 1800],
+    expect(
+      result.lines.map((line) => [line.line_id, line.discount_amount, line.total_amount]),
+    ).toEqual([
+      ['cart-item-b', 100, 900],
+      ['cart-item-a', 200, 1800],
     ]);
   });
 
@@ -319,7 +352,11 @@ describe('Stripe complete promotion allocation proof', () => {
     ['newer coupon shape', '0.discounts.0.discount.coupon', undefined],
     ['missing line binding', '0.price.product.metadata.sellbase_line_id', undefined],
     ['foreign store', '0.price.product.metadata.sellbase_store_id', 'foreign-store'],
-    ['foreign checkout', '0.price.product.metadata.sellbase_checkout_session_id', 'foreign-checkout'],
+    [
+      'foreign checkout',
+      '0.price.product.metadata.sellbase_checkout_session_id',
+      'foreign-checkout',
+    ],
     ['duplicate local binding', '1.price.product.metadata.sellbase_line_id', 'cart-item-a'],
     ['duplicate provider line', '1.id', 'li_promotion_0'],
     ['wrong line currency', '0.currency', 'eur'],
@@ -347,18 +384,28 @@ describe('Stripe complete promotion allocation proof', () => {
     ['missing breakdown', 'total_details.breakdown', undefined],
     ['null positive breakdown', 'total_details.breakdown', null],
     ['incomplete breakdown', 'total_details.breakdown.discounts.0.amount', 299],
-    ['foreign discount Session', 'total_details.breakdown.discounts.0.discount.checkout_session', 'cs_test_foreign'],
+    [
+      'foreign discount Session',
+      'total_details.breakdown.discounts.0.discount.checkout_session',
+      'cs_test_foreign',
+    ],
     ['wrong currency', 'currency', 'eur'],
     ['not complete', 'status', 'open'],
     ['subscription', 'mode', 'subscription'],
   ])('rejects retrieved %s', (_name, path, replacement) => {
-    expect(() => stripeProviderCheckoutDiscounts(
-      changed(session(), String(path), replacement), lines(), providerSession,
-    )).toThrow();
+    expect(() =>
+      stripeProviderCheckoutDiscounts(
+        changed(session(), String(path), replacement),
+        lines(),
+        providerSession,
+      ),
+    ).toThrow();
   });
 
   it('rejects an incomplete line list even if the remaining line itself is valid', () => {
-    expect(() => stripeProviderCheckoutDiscounts(session(), lines().slice(0, 1), providerSession)).toThrow();
+    expect(() =>
+      stripeProviderCheckoutDiscounts(session(), lines().slice(0, 1), providerSession),
+    ).toThrow();
   });
 
   it('supports opting in without applying a code', () => {
@@ -373,11 +420,18 @@ describe('Stripe complete promotion allocation proof', () => {
       },
     };
     const noDiscountLines = lines().map((line) => ({
-      ...line, amount_discount: 0, amount_total: line.amount_subtotal, discounts: [],
+      ...line,
+      amount_discount: 0,
+      amount_total: line.amount_subtotal,
+      discounts: [],
     }));
-    expect(stripeProviderCheckoutDiscounts(noCode, noDiscountLines, providerSession)).toMatchObject({
-      discount_amount: 0, discounts: [], amount: 3500,
-    });
+    expect(stripeProviderCheckoutDiscounts(noCode, noDiscountLines, providerSession)).toMatchObject(
+      {
+        discount_amount: 0,
+        discounts: [],
+        amount: 3500,
+      },
+    );
   });
 
   it('accepts documented explicit null expansions only when no discount or shipping was charged', () => {
@@ -389,11 +443,19 @@ describe('Stripe complete promotion allocation proof', () => {
       total_details: { amount_discount: 0, amount_shipping: null, amount_tax: 0, breakdown: null },
     };
     const noDiscountLines = lines().map((line) => ({
-      ...line, amount_discount: 0, amount_total: line.amount_subtotal, discounts: null,
+      ...line,
+      amount_discount: 0,
+      amount_total: line.amount_subtotal,
+      discounts: null,
     }));
-    expect(stripeProviderCheckoutDiscounts(noCode, noDiscountLines, providerSession)).toMatchObject({
-      discount_amount: 0, shipping_amount: 0, discounts: [], amount: 3000,
-    });
+    expect(stripeProviderCheckoutDiscounts(noCode, noDiscountLines, providerSession)).toMatchObject(
+      {
+        discount_amount: 0,
+        shipping_amount: 0,
+        discounts: [],
+        amount: 3000,
+      },
+    );
   });
 
   it('supports a zero-total order with complete 100% allocations and free shipping', () => {
@@ -405,16 +467,22 @@ describe('Stripe complete promotion allocation proof', () => {
       amount_total: 0,
       shipping_cost: null,
       total_details: {
-        amount_discount: 3000, amount_shipping: 0, amount_tax: 0,
+        amount_discount: 3000,
+        amount_shipping: 0,
+        amount_tax: 0,
         breakdown: { discounts: [{ amount: 3000, discount: discount() }], taxes: [] },
       },
     };
     const freeLines = lines().map((line) => ({
-      ...line, amount_discount: line.amount_subtotal, amount_total: 0,
+      ...line,
+      amount_discount: line.amount_subtotal,
+      amount_total: 0,
       discounts: [{ amount: line.amount_subtotal, discount: discount() }],
     }));
     expect(stripeProviderCheckoutDiscounts(free, freeLines, providerSession)).toMatchObject({
-      amount: 0, discount_amount: 3000, shipping_amount: 0,
+      amount: 0,
+      discount_amount: 3000,
+      shipping_amount: 0,
     });
   });
 
@@ -430,11 +498,14 @@ describe('Stripe complete promotion allocation proof', () => {
       },
     };
     const euroLines = lines().map((line) => ({
-      ...line, currency: 'eur', price: { ...line.price, currency: 'eur' },
+      ...line,
+      currency: 'eur',
+      price: { ...line.price, currency: 'eur' },
       discounts: [{ amount: line.amount_discount, discount: providerDiscount }],
     }));
     expect(stripeProviderCheckoutDiscounts(euro, euroLines, providerSession)).toMatchObject({
-      currency: 'EUR', discounts: [{ promotion_code_id: 'promo_promotion' }],
+      currency: 'EUR',
+      discounts: [{ promotion_code_id: 'promo_promotion' }],
     });
   });
 });
@@ -442,7 +513,8 @@ describe('Stripe complete promotion allocation proof', () => {
 describe('Stripe paginated discount transport', () => {
   it('retrieves every page with expansions, pinned version and a stable cursor', async () => {
     const fixtureLines = lines();
-    const network = vi.fn<typeof fetch>()
+    const network = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(session()))
       .mockResolvedValueOnce(Response.json(page([fixtureLines[1]], true)))
       .mockResolvedValueOnce(Response.json(page([fixtureLines[0]])));
@@ -473,7 +545,8 @@ describe('Stripe paginated discount transport', () => {
     ['empty continuing page', page([], true)],
     ['truncated final page', page(lines().slice(0, 1))],
   ])('rejects %s', async (_name, malformedPage) => {
-    const network = vi.fn<typeof fetch>()
+    const network = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(session()))
       .mockResolvedValueOnce(Response.json(malformedPage));
     const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
@@ -484,7 +557,8 @@ describe('Stripe paginated discount transport', () => {
   });
 
   it('stops repeated provider lines instead of following an endless cursor', async () => {
-    const network = vi.fn<typeof fetch>()
+    const network = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(session()))
       .mockResolvedValueOnce(Response.json(page([lines()[0]], true)))
       .mockResolvedValueOnce(Response.json(page([lines()[0]], true)));
@@ -508,7 +582,8 @@ describe('Stripe paginated discount transport', () => {
         },
       },
     }));
-    const network = vi.fn<typeof fetch>()
+    const network = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(session()))
       .mockResolvedValueOnce(Response.json(page(fullPage, true)));
     const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
@@ -521,7 +596,8 @@ describe('Stripe paginated discount transport', () => {
   it('bounds the whole paginated read, including a later page, and preserves unknown transport failure', async () => {
     vi.useFakeTimers();
     try {
-      const network = vi.fn<typeof fetch>()
+      const network = vi
+        .fn<typeof fetch>()
         .mockResolvedValueOnce(Response.json(session()))
         .mockResolvedValueOnce(Response.json(page([lines()[0]], true)))
         .mockImplementationOnce(async (_url, init) => {
@@ -532,9 +608,9 @@ describe('Stripe paginated discount transport', () => {
           });
         });
       const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
-      const rejected = expect(adapter.retrieveCheckoutDiscounts?.(providerSession)).rejects.toBeInstanceOf(
-        Stripe.errors.StripeConnectionError,
-      );
+      const rejected = expect(
+        adapter.retrieveCheckoutDiscounts?.(providerSession),
+      ).rejects.toBeInstanceOf(Stripe.errors.StripeConnectionError);
       await vi.advanceTimersByTimeAsync(STRIPE_DISCOUNT_READ_TIMEOUT_MS);
       await rejected;
       expect(network).toHaveBeenCalledTimes(3);
@@ -549,22 +625,32 @@ describe('Stripe paginated discount transport', () => {
     vi.useFakeTimers();
     try {
       let bodyAborted = false;
-      const network = vi.fn<typeof fetch>()
+      const network = vi
+        .fn<typeof fetch>()
         .mockResolvedValueOnce(Response.json(session()))
         .mockImplementationOnce(async (_url, init) => {
           const signal = init?.signal;
           if (!signal) throw new Error('Missing aggregate abort signal');
-          return new Response(new ReadableStream<Uint8Array>({
-            start(controller) {
-              signal.addEventListener('abort', () => {
-                bodyAborted = true;
-                controller.error(signal.reason);
-              }, { once: true });
-            },
-          }), { headers: { 'content-type': 'application/json' } });
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                signal.addEventListener(
+                  'abort',
+                  () => {
+                    bodyAborted = true;
+                    controller.error(signal.reason);
+                  },
+                  { once: true },
+                );
+              },
+            }),
+            { headers: { 'content-type': 'application/json' } },
+          );
         });
       const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
-      const rejected = expect(adapter.retrieveCheckoutDiscounts?.(providerSession)).rejects.toBeDefined();
+      const rejected = expect(
+        adapter.retrieveCheckoutDiscounts?.(providerSession),
+      ).rejects.toBeDefined();
       await vi.advanceTimersByTimeAsync(STRIPE_DISCOUNT_READ_TIMEOUT_MS);
       await rejected;
       expect(bodyAborted).toBe(true);
@@ -576,15 +662,19 @@ describe('Stripe paginated discount transport', () => {
   });
 
   it('keeps a rate limit retryable and never substitutes incomplete allocation evidence', async () => {
-    const network = vi.fn<typeof fetch>()
+    const network = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(session()))
-      .mockResolvedValueOnce(Response.json(
-        { error: { message: 'Provider busy', code: 'rate_limit' } },
-        { status: 429, headers: { 'request-id': 'req_promotion_retry' } },
-      ));
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { message: 'Provider busy', code: 'rate_limit' } },
+          { status: 429, headers: { 'request-id': 'req_promotion_retry' } },
+        ),
+      );
     const adapter = stripePayments({ secretKey: 'sk_test_fixture_only', fetch: network });
     await expect(adapter.retrieveCheckoutDiscounts?.(providerSession)).rejects.toMatchObject({
-      type: 'StripeRateLimitError', requestId: 'req_promotion_retry',
+      type: 'StripeRateLimitError',
+      requestId: 'req_promotion_retry',
     });
     expect(network).toHaveBeenCalledTimes(2);
   });

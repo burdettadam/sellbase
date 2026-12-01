@@ -375,4 +375,3 @@ export interface NotifyAdapter {
   send(message: NotifyMessage): Promise<{ provider_message_id: string }>;
   test(): Promise<{ ok: boolean; message: string }>;
 }
-

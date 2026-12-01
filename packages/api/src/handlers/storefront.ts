@@ -197,7 +197,9 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     await sql`
       update sellbase.carts set discount_codes = array(select distinct unnest(discount_codes || ${sql.array([code])}))
        where id = ${cart.id}`;
-    const view = await cartView(sql, storeId, params.token, deps.now(), () => deps.payments(storeId));
+    const view = await cartView(sql, storeId, params.token, deps.now(), () =>
+      deps.payments(storeId),
+    );
     const rejected = view.rejected_discounts.find((d) => d.code === code);
     if (rejected) {
       await sql`update sellbase.carts set discount_codes = array_remove(discount_codes, ${code}) where id = ${cart.id}`;
@@ -301,7 +303,9 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
           'Get options from POST /storefront/carts/:token/shipping-rates and send shipping_rate_id.',
         );
       }
-      const preview = await cartView(sql, storeId, cart.token, deps.now(), () => deps.payments(storeId));
+      const preview = await cartView(sql, storeId, cart.token, deps.now(), () =>
+        deps.payments(storeId),
+      );
       const rates = await (
         await deps.shipping(storeId)
       ).quote({
@@ -343,15 +347,16 @@ export function registerStorefront(app: Hono, deps: Deps, options: AppOptions) {
     const discountRequested = body.discount_mode === 'stripe_hosted';
     if (
       discountRequested &&
-      (body.pay_mode !== 'full' || !canUseHostedDiscounts({
-        configuredCurrency: store.settings.checkout?.stripe_hosted_discounts?.currency,
-        storeCurrency: store.default_currency,
-        cartCurrency: cart.currency,
-        tax: store.tax,
-        codes: cart.discount_codes,
-        appliedDiscountCount: plan.totals.applied_discounts.length,
-        lineCount: lines.length,
-      }))
+      (body.pay_mode !== 'full' ||
+        !canUseHostedDiscounts({
+          configuredCurrency: store.settings.checkout?.stripe_hosted_discounts?.currency,
+          storeCurrency: store.default_currency,
+          cartCurrency: cart.currency,
+          tax: store.tax,
+          codes: cart.discount_codes,
+          appliedDiscountCount: plan.totals.applied_discounts.length,
+          lineCount: lines.length,
+        }))
     ) {
       throw sellbaseError(
         'VALIDATION_ERROR',
@@ -613,4 +618,3 @@ export function requiredConsentOf(settings: unknown): string | null {
     ?.required_consent;
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
-

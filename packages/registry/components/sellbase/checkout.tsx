@@ -111,8 +111,7 @@ export function Checkout({
     !addressRequired ||
     Boolean(quotedAddress && JSON.stringify(quotedAddress) === JSON.stringify(address));
   const quotePending =
-    merchantShipping &&
-    (rates.isFetching || cart.isUpdating || (addressReady && !quoteMatches));
+    merchantShipping && (rates.isFetching || cart.isUpdating || (addressReady && !quoteMatches));
   const quotedTotals =
     merchantShipping &&
     !quotePending &&
@@ -129,20 +128,15 @@ export function Checkout({
     !merchantShipping ||
     Boolean(
       rate &&
-        rate.currency === cart.cart.currency &&
-        !rates.isError &&
-        !quotePending &&
-        (!addressRequired || (addressReady && quoteMatches)),
+      rate.currency === cart.cart.currency &&
+      !rates.isError &&
+      !quotePending &&
+      (!addressRequired || (addressReady && quoteMatches)),
     );
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (
-      !cart.token ||
-      checkout.isPending ||
-      (requiredConsent && !consent) ||
-      !merchantReady
-    )
+    if (!cart.token || checkout.isPending || (requiredConsent && !consent) || !merchantReady)
       return;
     const origin = window.location.origin;
     await checkout
@@ -302,7 +296,13 @@ export function Checkout({
             </div>
           )}
           <div className="flex justify-between text-base font-semibold">
-            <dt>{hostedPricing ? 'Importe provisional' : merchantShipping ? 'Total estimado' : 'Total'}</dt>
+            <dt>
+              {hostedPricing
+                ? 'Importe provisional'
+                : merchantShipping
+                  ? 'Total estimado'
+                  : 'Total'}
+            </dt>
             <dd data-testid="checkout-total">
               {quotePending
                 ? 'Actualizando…'
@@ -379,8 +379,8 @@ export function Checkout({
         )}
         {stripeDiscountsAvailable && depositAmount !== null && (
           <p className="text-sm text-[var(--sb-muted)]">
-            Los códigos promocionales de Stripe solo se aplican al pagar el total; los
-            anticipos conservan los descuentos de la tienda.
+            Los códigos promocionales de Stripe solo se aplican al pagar el total; los anticipos
+            conservan los descuentos de la tienda.
           </p>
         )}
         {requiredConsent && (
@@ -401,11 +401,7 @@ export function Checkout({
         )}
         <button
           type="submit"
-          disabled={
-            checkout.isPending ||
-            (Boolean(requiredConsent) && !consent) ||
-            !merchantReady
-          }
+          disabled={checkout.isPending || (Boolean(requiredConsent) && !consent) || !merchantReady}
           className="rounded-[var(--sb-radius)] bg-[var(--sb-primary)] py-3 font-medium text-[var(--sb-primary-fg)] disabled:opacity-50"
         >
           {checkout.isPending

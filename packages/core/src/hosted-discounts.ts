@@ -61,13 +61,13 @@ export function canUseHostedDiscounts(input: {
 }): boolean {
   return Boolean(
     input.configuredCurrency &&
-      input.configuredCurrency === input.storeCurrency &&
-      input.configuredCurrency === input.cartCurrency &&
-      hostedDiscountTaxSupported(input.tax) &&
-      input.codes.length === 0 &&
-      input.appliedDiscountCount === 0 &&
-      input.lineCount > 0 &&
-      input.lineCount <= 100,
+    input.configuredCurrency === input.storeCurrency &&
+    input.configuredCurrency === input.cartCurrency &&
+    hostedDiscountTaxSupported(input.tax) &&
+    input.codes.length === 0 &&
+    input.appliedDiscountCount === 0 &&
+    input.lineCount > 0 &&
+    input.lineCount <= 100,
   );
 }
 
@@ -89,7 +89,8 @@ export function freezeHostedDiscounts(input: {
     input.plan.totals.applied_discounts.length !== 0 ||
     input.plan.totals.discount_amount !== 0 ||
     input.lines.length !== input.plan.totals.lines.length
-  ) throw invalid();
+  )
+    throw invalid();
   const context = hostedDiscountContext.parse({
     mode: 'stripe_hosted',
     currency: input.currency,
@@ -104,7 +105,8 @@ export function freezeHostedDiscounts(input: {
       subtotal_amount: input.plan.totals.lines[i]?.subtotal_amount,
     })),
   });
-  if (new Set(context.lines.map(line => line.line_id)).size !== context.lines.length) throw invalid();
+  if (new Set(context.lines.map((line) => line.line_id)).size !== context.lines.length)
+    throw invalid();
   return context;
 }
 
@@ -121,16 +123,30 @@ export function discountContextFrom(totals: unknown): HostedDiscountContext {
 }
 
 const evidenceSchema = z.object({
-  store_id: id, checkout_session_id: id,
-  line_amount: amount, discount_amount: amount, shipping_amount: amount, tax_amount: amount,
+  store_id: id,
+  checkout_session_id: id,
+  line_amount: amount,
+  discount_amount: amount,
+  shipping_amount: amount,
+  tax_amount: amount,
 });
 const providerSchema = evidenceSchema.extend({
-  provider_session_id: z.string().min(1), currency, amount,
+  provider_session_id: z.string().min(1),
+  currency,
+  amount,
   discounts: z.array(providerDiscount).max(1),
-  lines: z.array(allocation.extend({
-    store_id: id, checkout_session_id: id, currency,
-    quantity: z.number().int().positive(), tax_amount: amount,
-  })).min(1).max(100),
+  lines: z
+    .array(
+      allocation.extend({
+        store_id: id,
+        checkout_session_id: id,
+        currency,
+        quantity: z.number().int().positive(),
+        tax_amount: amount,
+      }),
+    )
+    .min(1)
+    .max(100),
 });
 
 /** Only signed evidence plus a complete server-retrieved allocation may reprice an order. */
@@ -148,44 +164,64 @@ export function verifyHostedDiscounts(input: {
   const context = hostedDiscountContext.parse(input.context);
   const evidence = evidenceSchema.parse(input.evidence);
   const provider = providerSchema.parse(input.provider);
-  const gross = sumAmounts(context.lines.map(line => line.subtotal_amount));
+  const gross = sumAmounts(context.lines.map((line) => line.subtotal_amount));
   if (
     !hostedDiscountTaxSupported(context.tax) ||
-    context.currency !== input.currency || provider.currency !== input.currency ||
+    context.currency !== input.currency ||
+    provider.currency !== input.currency ||
     provider.provider_session_id !== input.provider_session_id ||
-    evidence.store_id !== input.store_id || provider.store_id !== input.store_id ||
+    evidence.store_id !== input.store_id ||
+    provider.store_id !== input.store_id ||
     evidence.checkout_session_id !== input.checkout_session_id ||
     provider.checkout_session_id !== input.checkout_session_id ||
-    evidence.line_amount !== gross || provider.line_amount !== gross ||
+    evidence.line_amount !== gross ||
+    provider.line_amount !== gross ||
     evidence.discount_amount !== provider.discount_amount ||
-    evidence.shipping_amount !== input.shipping_amount || provider.shipping_amount !== input.shipping_amount ||
-    evidence.tax_amount !== 0 || provider.tax_amount !== 0 ||
+    evidence.shipping_amount !== input.shipping_amount ||
+    provider.shipping_amount !== input.shipping_amount ||
+    evidence.tax_amount !== 0 ||
+    provider.tax_amount !== 0 ||
     provider.amount !== input.amount ||
     provider.lines.length !== context.lines.length ||
-    new Set(context.lines.map(line => line.line_id)).size !== context.lines.length ||
-    new Set(provider.lines.map(line => line.line_id)).size !== provider.lines.length ||
-    new Set(provider.lines.map(line => line.provider_line_id)).size !== provider.lines.length ||
+    new Set(context.lines.map((line) => line.line_id)).size !== context.lines.length ||
+    new Set(provider.lines.map((line) => line.line_id)).size !== provider.lines.length ||
+    new Set(provider.lines.map((line) => line.provider_line_id)).size !== provider.lines.length ||
     (provider.discount_amount > 0 && provider.discounts.length !== 1)
-  ) throw invalid();
-  const byId = new Map(provider.lines.map(line => [line.line_id, line]));
-  const lines = context.lines.map(frozen => {
+  )
+    throw invalid();
+  const byId = new Map(provider.lines.map((line) => [line.line_id, line]));
+  const lines = context.lines.map((frozen) => {
     const actual = byId.get(frozen.line_id);
     if (
       frozen.subtotal_amount !== multiplyAmount(frozen.unit_price_amount, frozen.quantity) ||
-      !actual || actual.store_id !== input.store_id || actual.checkout_session_id !== input.checkout_session_id ||
-      actual.currency !== input.currency || actual.quantity !== 1 ||
-      actual.subtotal_amount !== frozen.subtotal_amount || actual.discount_amount > actual.subtotal_amount ||
-      actual.tax_amount !== 0 || actual.total_amount !== actual.subtotal_amount - actual.discount_amount
-    ) throw invalid();
+      !actual ||
+      actual.store_id !== input.store_id ||
+      actual.checkout_session_id !== input.checkout_session_id ||
+      actual.currency !== input.currency ||
+      actual.quantity !== 1 ||
+      actual.subtotal_amount !== frozen.subtotal_amount ||
+      actual.discount_amount > actual.subtotal_amount ||
+      actual.tax_amount !== 0 ||
+      actual.total_amount !== actual.subtotal_amount - actual.discount_amount
+    )
+      throw invalid();
     return actual;
   });
-  const discount = sumAmounts(lines.map(line => line.discount_amount));
-  if (discount !== provider.discount_amount || input.amount !== gross - discount + input.shipping_amount) throw invalid();
+  const discount = sumAmounts(lines.map((line) => line.discount_amount));
+  if (
+    discount !== provider.discount_amount ||
+    input.amount !== gross - discount + input.shipping_amount
+  )
+    throw invalid();
   // Use the existing tax calculator on discounted gross weights. Restore original
   // quantities/subtotals afterwards; provider allocation owns the discount cents.
   const taxed = calculateTotals({
     currency: context.currency,
-    lines: lines.map(line => ({ id: line.line_id, unit_price_amount: line.total_amount, quantity: 1 })),
+    lines: lines.map((line) => ({
+      id: line.line_id,
+      unit_price_amount: line.total_amount,
+      quantity: 1,
+    })),
     shipping_amount: input.shipping_amount,
     tax: context.tax,
   });

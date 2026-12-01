@@ -238,7 +238,8 @@ export async function cartView(
   return {
     token: cart.token,
     ...(provider?.id === 'stripe' && provider.retrieveCheckoutDiscounts
-      ? { discount_mode: 'stripe_hosted' as const } : {}),
+      ? { discount_mode: 'stripe_hosted' as const }
+      : {}),
     currency: cart.currency,
     status: cart.status,
     email: cart.email,
@@ -293,4 +294,3 @@ export async function cartView(
     },
   };
 }
-

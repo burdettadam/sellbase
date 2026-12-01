@@ -225,7 +225,9 @@ export class SellbaseCheckout extends SellbaseElement {
       this.sending ||
       (consentText && !this.consent) ||
       (merchantShipping &&
-        (!rate || rate.currency !== c.currency || this.quotePending(needsAddress) ||
+        (!rate ||
+          rate.currency !== c.currency ||
+          this.quotePending(needsAddress) ||
           !this.quoteMatches(needsAddress)))
     )
       return;
@@ -286,7 +288,10 @@ export class SellbaseCheckout extends SellbaseElement {
       this.sending ||
       (Boolean(consentText) && !this.consent) ||
       (merchantShipping &&
-        (!rate || rate.currency !== c.currency || quotePending || !this.quoteMatches(needsAddress)));
+        (!rate ||
+          rate.currency !== c.currency ||
+          quotePending ||
+          !this.quoteMatches(needsAddress)));
     return `<form class="checkout" data-form="checkout">
       <div class="stack">
         <fieldset><legend>${esc(s.contact)}</legend>

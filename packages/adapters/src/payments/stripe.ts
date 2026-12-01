@@ -253,7 +253,8 @@ export function stripePayments(options: {
       const hostedShipping =
         input.hosted_shipping === undefined ? undefined : stripeHostedShippingParams(input);
       if (hostedShipping) metadata.sellbase_shipping_mode = 'stripe_hosted';
-      if (input.discount_mode === 'stripe_hosted') metadata.sellbase_discount_mode = 'stripe_hosted';
+      if (input.discount_mode === 'stripe_hosted')
+        metadata.sellbase_discount_mode = 'stripe_hosted';
       const reference = input.live_check_id ?? input.order_id ?? input.checkout_session_id;
       const params: Stripe2024CheckoutParams = {
         mode: 'payment',
@@ -519,7 +520,6 @@ export function stripePayments(options: {
       }
     },
 
-
     async retrieveCheckoutDiscounts(id) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), STRIPE_DISCOUNT_READ_TIMEOUT_MS);
@@ -534,11 +534,13 @@ export function stripePayments(options: {
         for (let pageNumber = 0; pageNumber < STRIPE_DISCOUNT_MAX_LINES; pageNumber++) {
           controller.signal.throwIfAborted();
           const page = stripeDiscountLinePage(
-            await stripeResult(discountClient.checkout.sessions.listLineItems(id, {
-              limit: 100,
-              expand: ['data.price.product', 'data.discounts'],
-              ...(cursor === undefined ? {} : { starting_after: cursor }),
-            })),
+            await stripeResult(
+              discountClient.checkout.sessions.listLineItems(id, {
+                limit: 100,
+                expand: ['data.price.product', 'data.discounts'],
+                ...(cursor === undefined ? {} : { starting_after: cursor }),
+              }),
+            ),
           );
           for (const line of page.data) {
             if (seen.has(line.id) || lines.length >= STRIPE_DISCOUNT_MAX_LINES) {

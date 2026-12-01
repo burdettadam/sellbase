@@ -87,7 +87,14 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
         if (!normalized) return 'ignored';
         const selectedPricing =
           normalized.type === 'checkout.paid'
-            ? await reconcileHostedDiscounts(tx, storeId, provider, normalized, discountPricing, shippingRate)
+            ? await reconcileHostedDiscounts(
+                tx,
+                storeId,
+                provider,
+                normalized,
+                discountPricing,
+                shippingRate,
+              )
             : null;
         const selectedShipping =
           normalized.type === 'checkout.paid'
@@ -135,7 +142,9 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
                 update sellbase.orders
                    set metadata = metadata || ${tx.json({
                      ...(selectedShipping ? { shipping_selection: selectedShipping } : {}),
-                     ...(selectedPricing?.discounts ? { stripe_discounts: selectedPricing.discounts } : {}),
+                     ...(selectedPricing?.discounts
+                       ? { stripe_discounts: selectedPricing.discounts }
+                       : {}),
                    } as never)}
                  where checkout_session_id = ${normalized.checkout_session_id} and store_id = ${storeId}`;
             }
@@ -184,4 +193,3 @@ export function createWebhooksApp(deps: Deps, basePath = '/sellbase-webhooks') {
 
   return app;
 }
-

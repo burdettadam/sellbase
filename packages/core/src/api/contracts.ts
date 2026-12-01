@@ -207,7 +207,9 @@ export const checkoutStartBody = z.object({
   discount_mode: z
     .enum(['merchant', 'stripe_hosted'])
     .optional()
-    .describe('Omit for merchant discounts. Stripe-hosted promotion codes require an eligible cart, explicit store opt-in and full payment.'),
+    .describe(
+      'Omit for merchant discounts. Stripe-hosted promotion codes require an eligible cart, explicit store opt-in and full payment.',
+    ),
   email: email.describe('Where the order confirmation and download links are sent.'),
   shipping_mode: z
     .enum(['merchant', 'stripe_hosted'])
@@ -1881,4 +1883,3 @@ export const routeList: readonly RouteDef[] = Object.values(routes);
 
 /** Valid scopes, re-exported for token UIs. */
 export const API_SCOPES = apiScope.options;
-
