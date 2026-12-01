@@ -11,12 +11,11 @@ import Stripe from 'stripe';
 import { z } from 'zod';
 
 /**
- * Stripe payments over the REST API with fetch; signed webhooks use Stripe's SDK
- * with Web Crypto in Deno Edge Functions, Node and workers. Phase 1: redirect with cards
+ * Stripe's official SDK uses Fetch and WebCrypto in Deno Edge Functions, Node
+ * and workers. Phase 1: redirect with cards
  * (Apple Pay / Google Pay come with cards). OXXO and other deferred methods: Phase 2.
  */
 
-const API = 'https://api.stripe.com/v1';
 /** Pinned so payloads do not change when the account's default version moves. */
 export const STRIPE_API_VERSION = '2024-06-20';
 /** Checkout events Sellbase needs (orders, balances, expiry, live checks). */
@@ -25,34 +24,45 @@ export const STRIPE_WEBHOOK_EVENTS = [
   'checkout.session.async_payment_succeeded',
   'checkout.session.async_payment_failed',
   'checkout.session.expired',
-];
+] satisfies Stripe.WebhookEndpointCreateParams.EnabledEvent[];
 /** Stripe Checkout sessions must live at least 30 minutes. */
 const MIN_SESSION_MS = 31 * 60_000;
 /** Bound the entire retrieve/expire/retrieve operation, including response bodies. */
 const CHECKOUT_EXPIRY_TIMEOUT_MS = 5_000;
+/** Match the SDK's normal request budget; expiry has a shorter aggregate budget. */
+const STRIPE_REQUEST_TIMEOUT_MS = 80_000;
 /** Reject webhook timestamps older than this (replay protection). */
 const WEBHOOK_TOLERANCE_S = 300;
 const webhookCrypto = Stripe.createSubtleCryptoProvider();
 
-type FormValue =
-  string | number | boolean | null | undefined | FormValue[] | { [key: string]: FormValue };
-
-/** Encodes nested objects the way Stripe expects: a[b][0][c]=1. */
-export function toStripeForm(value: Record<string, FormValue>): URLSearchParams {
-  const params = new URLSearchParams();
-  const walk = (prefix: string, v: FormValue) => {
-    if (v === undefined || v === null) return;
-    if (Array.isArray(v)) v.forEach((item, i) => walk(`${prefix}[${i}]`, item));
-    else if (typeof v === 'object')
-      for (const [k, inner] of Object.entries(v)) walk(`${prefix}[${k}]`, inner);
-    else params.append(prefix, String(v));
-  };
-  for (const [key, v] of Object.entries(value)) walk(key, v);
-  return params;
-}
-
-interface StripeError {
-  error?: { message?: string; code?: string; type?: string };
+/**
+ * Preserve Sellbase's actionable request errors without flattening unknown outcomes.
+ * The Stripe cause retains request IDs, error codes and provider diagnostics.
+ */
+async function stripeResult<T>(request: Promise<T>): Promise<T> {
+  try {
+    return await request;
+  } catch (error) {
+    if (!(error instanceof Stripe.errors.StripeError)) throw error;
+    const unauthorized = error instanceof Stripe.errors.StripeAuthenticationError;
+    const invalid =
+      error instanceof Stripe.errors.StripeInvalidRequestError ||
+      error instanceof Stripe.errors.StripeCardError ||
+      error instanceof Stripe.errors.StripePermissionError ||
+      error instanceof Stripe.errors.StripeIdempotencyError;
+    if (!unauthorized && !invalid) throw error;
+    throw Object.assign(
+      sellbaseError(
+        unauthorized ? 'UNAUTHORIZED' : 'VALIDATION_ERROR',
+        `Stripe: ${error.message}`,
+        unauthorized
+          ? 'The Stripe secret key is invalid. Reconnect with POST /integrations/stripe/connect.'
+          : 'Check the Stripe dashboard logs for this request.',
+        { stripe_code: error.code, status: error.statusCode, request_id: error.requestId },
+      ),
+      { cause: error },
+    );
+  }
 }
 
 function constructStripeEvent(payload: string, header: string, secret: string, nowSeconds: number) {
@@ -83,7 +93,7 @@ export function checkoutLineItems(input: CreateCheckoutInput) {
   const currency = input.currency.toLowerCase();
   // Each line is sent as one item whose price is the discounted line total, so Stripe
   // shows exactly what Sellbase computed (a per-unit price could not carry split cents).
-  const items: FormValue[] = input.lines.map((line) => ({
+  const items: Stripe.Checkout.SessionCreateParams.LineItem[] = input.lines.map((line) => ({
     quantity: 1,
     price_data: {
       currency,
@@ -169,38 +179,30 @@ export function stripePayments(options: {
   const doFetch = options.fetch ?? fetch;
   const now = options.now ?? (() => new Date());
 
-  async function call<T>(
-    method: 'GET' | 'POST' | 'DELETE',
-    path: string,
-    body?: URLSearchParams,
-    idempotencyKey?: string,
-    signal?: AbortSignal,
-  ): Promise<T> {
-    const res = await doFetch(`${API}${path}`, {
-      method,
-      ...(signal ? { signal } : {}),
-      headers: {
-        authorization: `Bearer ${options.secretKey}`,
-        'stripe-version': STRIPE_API_VERSION,
-        ...(body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}),
-        ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
-      },
-      ...(body ? { body } : {}),
+  function createClient(signal?: AbortSignal) {
+    // The SDK has a per-request timeout but no AbortSignal request option. Only
+    // expiration needs this bridge to share its caller/aggregate budget across calls.
+    const transport: typeof fetch = signal
+      ? (url, init) => {
+          signal.throwIfAborted();
+          return doFetch(url, {
+            ...init,
+            signal: AbortSignal.any([signal, ...(init?.signal ? [init.signal] : [])]),
+          });
+        }
+      : doFetch;
+    return new Stripe(options.secretKey, {
+      // SDK types describe its latest API version; the wire contract stays pinned.
+      apiVersion: STRIPE_API_VERSION as Stripe.LatestApiVersion,
+      httpClient: Stripe.createFetchHttpClient(transport),
+      timeout: STRIPE_REQUEST_TIMEOUT_MS,
+      // Stripe still retries ECONNRESET/EPIPE once. Mutation idempotency keys are
+      // explicit below; this does not replace durable application reconciliation.
+      maxNetworkRetries: 0,
+      telemetry: false,
     });
-    const json = (await res.json()) as T & StripeError;
-    if (!res.ok) {
-      const message = json.error?.message ?? `Stripe returned ${res.status}`;
-      throw sellbaseError(
-        res.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_ERROR',
-        `Stripe: ${message}`,
-        res.status === 401
-          ? 'The Stripe secret key is invalid. Reconnect with POST /integrations/stripe/connect.'
-          : 'Check the Stripe dashboard logs for this request.',
-        { stripe_code: json.error?.code, status: res.status },
-      );
-    }
-    return json;
   }
+  const client = createClient();
 
   return {
     id: 'stripe',
@@ -227,11 +229,11 @@ export function stripePayments(options: {
               sellbase_checkout_session_id: input.checkout_session_id ?? '',
               sellbase_store_id: input.store_id,
             };
-      const body = toStripeForm({
+      const reference = input.live_check_id ?? input.order_id ?? input.checkout_session_id;
+      const params: Stripe.Checkout.SessionCreateParams = {
         mode: 'payment',
         customer_email: input.email,
-        client_reference_id:
-          input.live_check_id ?? input.order_id ?? input.checkout_session_id ?? undefined,
+        ...(reference !== null ? { client_reference_id: reference } : {}),
         success_url: input.success_url,
         cancel_url: input.cancel_url,
         expires_at: Math.floor(expiresAt / 1000),
@@ -256,12 +258,9 @@ export function stripePayments(options: {
           : {}),
         metadata,
         payment_intent_data: { metadata, ...(input.email ? { receipt_email: input.email } : {}) },
-      });
-      const session = await call<{ id: string; url: string; amount_total: number }>(
-        'POST',
-        '/checkout/sessions',
-        body,
-        input.idempotency_key,
+      };
+      const session = await stripeResult(
+        client.checkout.sessions.create(params, { idempotencyKey: input.idempotency_key }),
       );
       if (session.amount_total !== input.amount_total) {
         throw sellbaseError(
@@ -270,11 +269,18 @@ export function stripePayments(options: {
           'Report this as a bug; the checkout was not started.',
         );
       }
+      if (!session.url) {
+        throw sellbaseError(
+          'INTERNAL_ERROR',
+          'Stripe returned a Checkout Session without a redirect URL.',
+          'Check the Stripe dashboard logs for this request.',
+          { provider_session_id: session.id },
+        );
+      }
       return { mode: 'redirect', provider_session_id: session.id, url: session.url };
     },
 
     async expireCheckout(input) {
-      const path = `/checkout/sessions/${encodeURIComponent(input.provider_session_id)}`;
       const controller = new AbortController();
       const cancel = () => controller.abort(input.signal?.reason);
       if (input.signal?.aborted) cancel();
@@ -296,18 +302,19 @@ export function stripePayments(options: {
       };
       try {
         controller.signal.throwIfAborted();
+        const expiryClient = createClient(controller.signal);
         const current = stateOf(
-          await call<unknown>('GET', path, undefined, undefined, controller.signal),
+          await stripeResult(expiryClient.checkout.sessions.retrieve(input.provider_session_id)),
         );
         if (current !== 'open') return current;
         try {
           return stateOf(
-            await call<unknown>(
-              'POST',
-              `${path}/expire`,
-              undefined,
-              `expire-${input.checkout_session_id}`,
-              controller.signal,
+            await stripeResult(
+              expiryClient.checkout.sessions.expire(
+                input.provider_session_id,
+                {},
+                { idempotencyKey: `expire-${input.checkout_session_id}` },
+              ),
             ),
           );
         } catch {
@@ -315,7 +322,9 @@ export function stripePayments(options: {
           // the response was lost. An error alone is never evidence that stock is free.
           // If our budget was exhausted, retry on the next jobs run instead.
           controller.signal.throwIfAborted();
-          return stateOf(await call<unknown>('GET', path, undefined, undefined, controller.signal));
+          return stateOf(
+            await stripeResult(expiryClient.checkout.sessions.retrieve(input.provider_session_id)),
+          );
         }
       } finally {
         clearTimeout(timeout);
@@ -340,7 +349,7 @@ export function stripePayments(options: {
     },
 
     mapEvent(evt: ProviderEvent): NormalizedPaymentEvent | null {
-      if (!STRIPE_WEBHOOK_EVENTS.includes(evt.type)) return null;
+      if (!STRIPE_WEBHOOK_EVENTS.some((type) => type === evt.type)) return null;
       const reference = checkoutReferenceSchema.safeParse(evt);
       if (reference.success) {
         const session = reference.data.data.object;
@@ -451,15 +460,15 @@ export function stripePayments(options: {
     },
 
     async refund(input) {
-      const refund = await call<{ id: string; status: string }>(
-        'POST',
-        '/refunds',
-        toStripeForm({
-          payment_intent: input.provider_payment_id,
-          amount: input.amount,
-          metadata: { reason: input.reason },
-        }),
-        input.idempotency_key,
+      const refund = await stripeResult(
+        client.refunds.create(
+          {
+            payment_intent: input.provider_payment_id,
+            amount: input.amount,
+            metadata: { reason: input.reason },
+          },
+          { idempotencyKey: input.idempotency_key },
+        ),
       );
       return {
         provider_refund_id: refund.id,
@@ -480,19 +489,19 @@ export function stripePayments(options: {
           'Connect a test key (sk_test_…) or run test_purchase in a staging project.',
         );
       }
-      const intent = await call<{ id: string; status: string; amount: number; currency: string }>(
-        'POST',
-        '/payment_intents',
-        toStripeForm({
-          amount: input.amount,
-          currency: input.currency.toLowerCase(),
-          payment_method: 'pm_card_visa',
-          confirm: true,
-          automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
-          description: 'Sellbase test purchase',
-          metadata: input.metadata,
-        }),
-        input.idempotency_key,
+      const intent = await stripeResult(
+        client.paymentIntents.create(
+          {
+            amount: input.amount,
+            currency: input.currency.toLowerCase(),
+            payment_method: 'pm_card_visa',
+            confirm: true,
+            automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
+            description: 'Sellbase test purchase',
+            metadata: input.metadata,
+          },
+          { idempotencyKey: input.idempotency_key },
+        ),
       );
       if (intent.status !== 'succeeded') {
         throw sellbaseError(
@@ -515,16 +524,15 @@ export function stripePayments(options: {
     },
 
     async account(): Promise<PaymentAccount> {
-      const a = await call<{
-        id: string;
-        country: string;
-        default_currency: string;
-        charges_enabled: boolean;
-        payouts_enabled: boolean;
-        details_submitted: boolean;
-        business_profile?: { name?: string | null };
-        settings?: { dashboard?: { display_name?: string | null } };
-      }>('GET', '/account');
+      const a = await stripeResult(client.accounts.retrieve(null));
+      if (!a.country || !a.default_currency) {
+        throw sellbaseError(
+          'INTERNAL_ERROR',
+          'Stripe returned an account without its country or default currency.',
+          'Check the Stripe account configuration and retry.',
+          { provider_account_id: a.id },
+        );
+      }
       return {
         id: a.id,
         name: a.business_profile?.name ?? a.settings?.dashboard?.display_name ?? null,
@@ -538,25 +546,21 @@ export function stripePayments(options: {
     },
 
     async ensureWebhook(url, { haveSecret }) {
-      const list = await call<{ data: { id: string; url: string }[] }>(
-        'GET',
-        '/webhook_endpoints?limit=100',
-      );
+      const list = await stripeResult(client.webhookEndpoints.list({ limit: 100 }));
       const existing = list.data.find((e) => e.url === url);
       if (existing && haveSecret) {
-        await call(
-          'POST',
-          `/webhook_endpoints/${existing.id}`,
-          toStripeForm({ enabled_events: STRIPE_WEBHOOK_EVENTS, disabled: false }),
+        await stripeResult(
+          client.webhookEndpoints.update(existing.id, {
+            enabled_events: STRIPE_WEBHOOK_EVENTS,
+            disabled: false,
+          }),
         );
         return { endpoint_id: existing.id, secret: null, created: false };
       }
       // Stripe only shows a signing secret at creation: without ours, start over.
-      if (existing) await call('DELETE', `/webhook_endpoints/${existing.id}`);
-      const created = await call<{ id: string; secret: string }>(
-        'POST',
-        '/webhook_endpoints',
-        toStripeForm({
+      if (existing) await stripeResult(client.webhookEndpoints.del(existing.id));
+      const created = await stripeResult(
+        client.webhookEndpoints.create({
           url,
           enabled_events: STRIPE_WEBHOOK_EVENTS,
           api_version: STRIPE_API_VERSION,
@@ -564,6 +568,14 @@ export function stripePayments(options: {
           metadata: { sellbase: 'true' },
         }),
       );
+      if (!created.secret) {
+        throw sellbaseError(
+          'INTERNAL_ERROR',
+          'Stripe did not return the new webhook signing secret.',
+          'Reconnect the Stripe integration to create a usable webhook endpoint.',
+          { endpoint_id: created.id },
+        );
+      }
       return { endpoint_id: created.id, secret: created.secret, created: true };
     },
 

@@ -3,7 +3,6 @@ import Stripe from 'stripe';
 import {
   checkoutLineItems,
   stripePayments,
-  toStripeForm,
   verifyStripeSignature,
 } from '../src/index.js';
 
@@ -61,13 +60,6 @@ describe('refunds', () => {
       expect(new URLSearchParams(String(init?.body)).get('payment_intent')).toBe('pi_test');
     },
   );
-});
-
-describe('toStripeForm', () => {
-  it('encodes nested objects and arrays', () => {
-    const form = toStripeForm({ a: 1, b: { c: 'x', d: [{ e: true }] }, skip: undefined });
-    expect(form.toString()).toBe('a=1&b%5Bc%5D=x&b%5Bd%5D%5B0%5D%5Be%5D=true');
-  });
 });
 
 describe('checkoutLineItems', () => {
@@ -205,12 +197,12 @@ describe('Stripe raw webhook verification', () => {
 });
 
 describe('stripePayments', () => {
-  const calls: { url: string; body: string; headers: Record<string, string> }[] = [];
+  const calls: { url: string; body: string; headers: Headers }[] = [];
   const fakeFetch = (async (url: string, init: RequestInit) => {
     calls.push({
       url,
       body: String(init.body ?? ''),
-      headers: init.headers as Record<string, string>,
+      headers: new Headers(init.headers),
     });
     return new Response(
       JSON.stringify({
@@ -240,7 +232,7 @@ describe('stripePayments', () => {
     expect(form.get('payment_method_types[0]')).toBe('card');
     expect(form.get('payment_intent_data[receipt_email]')).toBe('buyer@test.dev');
     expect(Number(form.get('expires_at'))).toBe(Date.parse('2026-01-01T00:31:00Z') / 1000);
-    expect(calls[0]?.headers['idempotency-key']).toBe('sess-1');
+    expect(calls[0]?.headers.get('idempotency-key')).toBe('sess-1');
   });
 
   it('omits the receipt email when a checkout has no customer email', async () => {
@@ -458,7 +450,7 @@ describe('live mode helpers', () => {
         method,
         path,
         body,
-        version: (init.headers as Record<string, string>)['stripe-version'] ?? '',
+        version: new Headers(init.headers).get('stripe-version') ?? '',
       });
       const handler = routes[`${method} ${path}`];
       if (!handler)
@@ -691,7 +683,10 @@ describe('Stripe inventory expiry confirmation', () => {
 
   it('keeps an ambiguous expire result ambiguous if the follow-up lookup also fails', async () => {
     const { adapter } = mock([state('open'), new Error('timeout'), new Error('offline')]);
-    await expect(adapter.expireCheckout?.(input)).rejects.toThrow('offline');
+    await expect(adapter.expireCheckout?.(input)).rejects.toMatchObject({
+      type: 'StripeConnectionError',
+      detail: { message: 'offline' },
+    });
   });
 
   it.each([

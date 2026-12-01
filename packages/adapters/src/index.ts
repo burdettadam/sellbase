@@ -8,6 +8,5 @@ export { resendNotify } from './notify/resend.js';
 export {
   stripePayments,
   verifyStripeSignature,
-  toStripeForm,
   checkoutLineItems,
 } from './payments/stripe.js';
