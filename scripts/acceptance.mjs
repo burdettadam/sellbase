@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { packSellbase } from './lib/pack.mjs';
+import { writeAcceptanceNextFixture } from './lib/acceptance-next-fixture.mjs';
 
 const repo = resolve(import.meta.dirname, '..');
 const supabaseBin = join(repo, 'node_modules/.bin/supabase');
@@ -80,26 +81,7 @@ const { packs, overrides } = await packSellbase(repo);
 const app = await mkdtemp(join(tmpdir(), 'sellbase-accept-'));
 say(`Clean Next.js project in ${app}`);
 await mkdir(join(app, 'app'), { recursive: true });
-await writeFile(
-  join(app, 'package.json'),
-  JSON.stringify(
-    {
-      name: 'accept-store',
-      private: true,
-      scripts: { build: 'next build' },
-      dependencies: { next: '^16.3.6', react: '^19.3.0', 'react-dom': '^19.3.0' },
-      devDependencies: {
-        typescript: '~6.0.3',
-        '@types/react': '^19.3.0',
-        '@types/node': '^24.0.0',
-      },
-      // Unpublished packages resolve to the local tarballs.
-      pnpm: { overrides },
-    },
-    null,
-    2,
-  ),
-);
+await writeAcceptanceNextFixture(app, overrides);
 await writeFile(
   join(app, 'app/layout.tsx'),
   `export default function RootLayout({ children }: { children: React.ReactNode }) {\n  return <html lang="es"><body>{children}</body></html>;\n}\n`,
@@ -131,7 +113,7 @@ await writeFile(
     2,
   ),
 );
-sh('pnpm', ['install'], app, { quiet: true });
+sh('pnpm', ['install', '--frozen-lockfile'], app, { quiet: true });
 sh(supabaseBin, ['init', '--force'], app, { quiet: true });
 let toml = await readFile(join(app, 'supabase/config.toml'), 'utf8');
 toml = toml
