@@ -104,9 +104,36 @@ export function Checkout({
 
   if (cart.isLoading || storeLoading) return <p aria-busy="true">Cargando…</p>;
   if (!cart.cart || cart.cart.items.length === 0) return <p>Tu carrito está vacío.</p>;
-  const totals = cart.cart.totals;
-  const shippingAmount = merchantShipping ? (rate?.amount ?? 0) : 0;
+  const cartTotals = cart.cart.totals;
+  const depositAmount = cartTotals.deposit_amount;
   const addressRequired = merchantShipping && (rate?.requires_address ?? true);
+  const quoteMatches =
+    !addressRequired ||
+    Boolean(quotedAddress && JSON.stringify(quotedAddress) === JSON.stringify(address));
+  const quotePending =
+    merchantShipping &&
+    (rates.isFetching || cart.isUpdating || (addressReady && !quoteMatches));
+  const quotedTotals =
+    merchantShipping &&
+    !quotePending &&
+    !rates.isError &&
+    quoteMatches &&
+    rate?.currency === cart.cart.currency &&
+    rate.totals?.currency === cart.cart.currency
+      ? rate.totals
+      : undefined;
+  const totals = quotedTotals ?? cartTotals;
+  const awaitingTotals = merchantShipping && !quotedTotals;
+  const shippingAmount = quotedTotals?.shipping_amount ?? rate?.amount;
+  const merchantReady =
+    !merchantShipping ||
+    Boolean(
+      rate &&
+        rate.currency === cart.cart.currency &&
+        !rates.isError &&
+        !quotePending &&
+        (!addressRequired || (addressReady && quoteMatches)),
+    );
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -114,7 +141,7 @@ export function Checkout({
       !cart.token ||
       checkout.isPending ||
       (requiredConsent && !consent) ||
-      (merchantShipping && (!rate || rates.isFetching))
+      !merchantReady
     )
       return;
     const origin = window.location.origin;
@@ -264,31 +291,49 @@ export function Checkout({
               <dd>
                 {hostedShipping
                   ? 'Se elige en Stripe'
-                  : rate
-                    ? shippingAmount
-                      ? cart.format(shippingAmount)
-                      : 'Gratis'
-                    : '—'}
+                  : quotePending
+                    ? 'Actualizando…'
+                    : rate?.currency === cart.cart.currency && shippingAmount !== undefined
+                      ? shippingAmount
+                        ? cart.format(shippingAmount)
+                        : 'Gratis'
+                      : '—'}
               </dd>
             </div>
           )}
           <div className="flex justify-between text-base font-semibold">
-            <dt>{hostedPricing ? 'Importe provisional' : 'Total'}</dt>
+            <dt>{hostedPricing ? 'Importe provisional' : merchantShipping ? 'Total estimado' : 'Total'}</dt>
             <dd data-testid="checkout-total">
-              {cart.format(totals.total_amount + shippingAmount)}
+              {quotePending
+                ? 'Actualizando…'
+                : awaitingTotals
+                  ? 'Se confirma al pagar'
+                  : cart.format(totals.total_amount)}
             </dd>
           </div>
-          {totals.tax_amount > 0 && totals.tax_mode === 'inclusive' && (
+          {(totals.tax_amount > 0 || awaitingTotals || quotePending) && (
             <div className="flex justify-between text-xs text-[var(--sb-muted)]">
-              <dt>{hostedDiscounts ? 'Impuestos estimados' : 'Impuestos'}</dt>
-              <dd>Incluidos</dd>
+              <dt>
+                {hostedPricing
+                  ? 'Impuestos estimados'
+                  : totals.tax_mode === 'inclusive'
+                    ? 'Impuestos incluidos'
+                    : 'Impuestos'}
+              </dt>
+              <dd>
+                {quotePending
+                  ? 'Actualizando…'
+                  : awaitingTotals
+                    ? 'Se confirma al pagar'
+                    : cart.format(totals.tax_amount)}
+              </dd>
             </div>
           )}
-          {payMode === 'deposit' && totals.deposit_amount !== null && (
+          {payMode === 'deposit' && depositAmount !== null && (
             <div className="flex justify-between font-semibold text-[var(--sb-primary)]">
               <dt>Pagas hoy</dt>
               <dd data-testid="checkout-due-now">
-                {cart.format(totals.deposit_amount + shippingAmount)}
+                {merchantShipping ? 'Se confirma al pagar' : cart.format(depositAmount)}
               </dd>
             </div>
           )}
@@ -298,7 +343,12 @@ export function Checkout({
             Revisa el total final en Stripe antes de confirmar el pago.
           </p>
         )}
-        {totals.deposit_amount !== null && (
+        {awaitingTotals && !quotePending && (
+          <p className="text-sm text-[var(--sb-muted)]">
+            Los impuestos y el total finales se confirman antes del pago.
+          </p>
+        )}
+        {depositAmount !== null && (
           <fieldset className="flex flex-col gap-2 text-sm">
             <legend className="mb-1 font-medium">¿Cómo quieres pagar?</legend>
             <label className="flex items-center gap-2">
@@ -308,7 +358,9 @@ export function Checkout({
                 checked={payMode === 'deposit'}
                 onChange={() => setPayMode('deposit')}
               />
-              Anticipo de {cart.format(totals.deposit_amount)} (el resto después)
+              {merchantShipping
+                ? 'Anticipo (importe final al pagar)'
+                : `Anticipo de ${cart.format(depositAmount)} (el resto después)`}
             </label>
             <label className="flex items-center gap-2">
               <input
@@ -319,11 +371,13 @@ export function Checkout({
               />
               {hostedPricing
                 ? 'Total (importe final en Stripe)'
-                : `Total (${cart.format(totals.total_amount + shippingAmount)})`}
+                : awaitingTotals || quotePending
+                  ? 'Total (importe final al pagar)'
+                  : `Total (${cart.format(totals.total_amount)})`}
             </label>
           </fieldset>
         )}
-        {stripeDiscountsAvailable && totals.deposit_amount !== null && (
+        {stripeDiscountsAvailable && depositAmount !== null && (
           <p className="text-sm text-[var(--sb-muted)]">
             Los códigos promocionales de Stripe solo se aplican al pagar el total; los
             anticipos conservan los descuentos de la tienda.
@@ -350,7 +404,7 @@ export function Checkout({
           disabled={
             checkout.isPending ||
             (Boolean(requiredConsent) && !consent) ||
-            (merchantShipping && (!rate || rates.isFetching))
+            !merchantReady
           }
           className="rounded-[var(--sb-radius)] bg-[var(--sb-primary)] py-3 font-medium text-[var(--sb-primary-fg)] disabled:opacity-50"
         >

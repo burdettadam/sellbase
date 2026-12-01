@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configure, defineElements, Sellbase } from '../src/index.js';
 import { resetStore } from '../src/store.js';
+import type { ShippingRate } from '@sellbase/sdk';
 
 /** In-memory storefront API: two products, carts by token. */
 let requiredConsent: string | null = null;
@@ -9,6 +10,11 @@ let storeDiscountMode: 'merchant' | 'stripe_hosted' | undefined;
 let cartDiscountMode: 'merchant' | 'stripe_hosted' | undefined;
 let discountCodes: string[] = [];
 let cartTaxAmount = 0;
+let cartTaxMode: 'inclusive' | 'exclusive' = 'inclusive';
+let cartTotalAmount: number | undefined;
+let shippingRateAmount = 9900;
+let shippingTotals: ShippingRate['totals'] | null | undefined;
+let rateResponseWait: Promise<void> | null = null;
 let storeCurrency = 'MXN';
 let requiresShipping = true;
 let depositAmount: number | null = null;
@@ -123,8 +129,8 @@ function fakeApi() {
         discount_amount: 0,
         shipping_amount: 0,
         tax_amount: cartTaxAmount,
-        tax_mode: 'inclusive',
-        total_amount: total,
+        tax_mode: cartTaxMode,
+        total_amount: cartTotalAmount ?? total,
         deposit_amount: depositAmount,
       },
     };
@@ -151,19 +157,30 @@ function fakeApi() {
       return json(view(items[1] ?? ''));
     }
     const rates = /^\/storefront\/carts\/([^/]+)\/shipping-rates$/.exec(path);
-    if (rates)
+    if (rates) {
+      const quoted = shippingTotals === undefined
+        ? {
+            currency: 'MXN', subtotal_amount: 89000, discount_amount: 0,
+            shipping_amount: 9900, tax_amount: 0, tax_mode: 'inclusive', total_amount: 98900,
+          }
+        : shippingTotals;
+      const rateAmount = shippingRateAmount;
+      const wait = rateResponseWait;
+      if (wait) await wait;
       return json({
         rates: [
           {
             id: 'manual:flat',
             carrier: 'manual',
             service: 'Envío estándar',
-            amount: 9900,
+            amount: rateAmount,
             currency: 'MXN',
             requires_address: true,
+            ...(quoted ? { totals: quoted } : {}),
           },
         ],
       });
+    }
     const discounts = /^\/storefront\/carts\/([^/]+)\/discounts(?:\/(.+))?$/.exec(path);
     if (discounts) {
       if (init.method === 'POST') discountCodes.push(body.code);
@@ -236,6 +253,10 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 async function settle() {
   for (let i = 0; i < 10; i++) await tick();
 }
+async function settleQuote() {
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  await settle();
+}
 const shadow = (selector: string) => document.querySelector(selector)?.shadowRoot as ShadowRoot;
 
 let api: ReturnType<typeof fakeApi>;
@@ -252,6 +273,11 @@ beforeEach(() => {
   cartDiscountMode = undefined;
   discountCodes = [];
   cartTaxAmount = 0;
+  cartTaxMode = 'inclusive';
+  cartTotalAmount = undefined;
+  shippingRateAmount = 9900;
+  shippingTotals = undefined;
+  rateResponseWait = null;
   storeCurrency = 'MXN';
   requiresShipping = true;
   depositAmount = null;
@@ -346,7 +372,7 @@ describe('<sellbase-checkout>', () => {
       await settle();
       const root = shadow('sellbase-checkout');
       expect(root.textContent).toContain('Envío estándar');
-      expect(root.querySelector('[data-total]')?.textContent).toContain('989');
+      expect(root.querySelector('[data-total]')?.textContent).toBe('Se confirma al pagar');
       const pay = () => root.querySelector('button[type="submit"]') as HTMLButtonElement;
       expect(pay().disabled).toBe(true); // consent not given yet
 
@@ -364,7 +390,8 @@ describe('<sellbase-checkout>', () => {
       const consent = root.querySelector('[name="consent"]') as HTMLInputElement;
       consent.checked = true;
       consent.dispatchEvent(new Event('change', { bubbles: true }));
-      await settle();
+      await settleQuote();
+      expect(root.querySelector('[data-total]')?.textContent).toContain('989');
       expect(pay().disabled).toBe(false);
       root
         .querySelector('form[data-form="checkout"]')
@@ -485,7 +512,7 @@ describe('Stripe-hosted shipping checkout', () => {
     expect(root.querySelector('[name="line1"]')?.hasAttribute('required')).toBe(true);
     expect(root.textContent).toContain('Envío estándar');
     expect(root.textContent).not.toContain('Importe provisional');
-    expect(root.querySelector('[data-total]')?.textContent).toContain('989');
+    expect(root.querySelector('[data-total]')?.textContent).toBe('Se confirma al pagar');
 
     choosePayment(root, 'full');
     await settle();
@@ -504,6 +531,7 @@ describe('Stripe-hosted shipping checkout', () => {
     setInput(root, 'city', 'Test City');
     setInput(root, 'state', 'Test State');
     setInput(root, 'postal_code', '12345');
+    await settleQuote();
     submit(root);
     await settle();
     expect(api.checkouts[0]).toMatchObject({
@@ -534,6 +562,7 @@ describe('Stripe-hosted shipping checkout', () => {
     setInput(root, 'line1', 'Test Street 1');
     setInput(root, 'city', 'Test City');
     setInput(root, 'postal_code', '12345');
+    await settleQuote();
     submit(root);
     await settle();
     expect(api.checkouts).toHaveLength(1);
@@ -626,9 +655,8 @@ describe('Stripe-hosted promotion UI', () => {
           ? 'Review your final total on Stripe before confirming payment.'
           : 'Revisa el total final en Stripe antes de confirmar el pago.',
       );
-      expect(root.textContent).toContain(
-        locale === 'en' ? 'Estimated included tax:' : 'Impuestos incluidos estimados:',
-      );
+      expect(root.querySelector('[data-tax]')?.parentElement?.querySelector('dt')?.textContent)
+        .toBe(locale === 'en' ? 'Estimated taxes' : 'Impuestos estimados');
       expect(root.querySelector('[data-total]')?.parentElement?.querySelector('dt')?.textContent)
         .toBe(locale === 'en' ? 'Provisional amount' : 'Importe provisional');
       expect(root.querySelector('[name="line1"]')).toBeNull();
@@ -694,6 +722,7 @@ describe('Stripe-hosted promotion UI', () => {
     setInput(root, 'line1', 'Test Street 1');
     setInput(root, 'city', 'Test City');
     setInput(root, 'postal_code', '12345');
+    await settleQuote();
     submit(root);
     await settle();
     expect(api.checkouts[0]).toMatchObject({
@@ -835,6 +864,160 @@ describe('Stripe-hosted promotion UI', () => {
       )).toHaveLength(1);
     },
   );
+});
+
+describe('authoritative merchant delivery totals', () => {
+  const setInput = (root: ShadowRoot, name: string, value: string) => {
+    const input = root.querySelector<HTMLInputElement>(`[name="${name}"]`);
+    if (!input) throw new Error('Expected merchant address input');
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const submit = (root: ShadowRoot) =>
+    root.querySelector('form[data-form="checkout"]')
+      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  const totalText = (root: ShadowRoot) => root.querySelector('[data-total]')?.textContent;
+  const rowValue = (root: ShadowRoot, label: string) =>
+    [...root.querySelectorAll('dt')].find((item) => item.textContent === label)?.nextElementSibling?.textContent;
+  const fixedQuote = (overrides: Partial<NonNullable<ShippingRate['totals']>> = {}) => ({
+    currency: 'MXN', subtotal_amount: 89000, discount_amount: 0, shipping_amount: 9900,
+    tax_amount: 0, tax_mode: 'inclusive' as const, total_amount: 98900,
+    ...overrides,
+  });
+  const openCheckout = async () => {
+    vi.stubGlobal('location', {
+      ...window.location,
+      assign: vi.fn(),
+      origin: 'https://tienda.test',
+      pathname: '/checkout',
+      search: '',
+    });
+    await Sellbase.cart.add('v1', 1);
+    document.body.insertAdjacentHTML('beforeend', '<sellbase-checkout></sellbase-checkout>');
+    await settle();
+    const root = shadow('sellbase-checkout');
+    setInput(root, 'email', 'quote@test.dev');
+    setInput(root, 'first_name', 'Test');
+    setInput(root, 'line1', 'Test Street 1');
+    setInput(root, 'city', 'Test City');
+    setInput(root, 'state', 'Test State');
+    setInput(root, 'postal_code', '12345');
+    await settleQuote();
+    return root;
+  };
+
+  it('displays the quoted exclusive tax and total without adding shipping to cart tax', async () => {
+    cartTaxMode = 'exclusive';
+    cartTaxAmount = 14240;
+    cartTotalAmount = 103240;
+    shippingTotals = fixedQuote({
+      tax_mode: 'exclusive', tax_amount: 15824, total_amount: 114724,
+    });
+    const root = await openCheckout();
+    expect(totalText(root)).toContain('1,147.24');
+    expect(root.querySelector('[data-tax]')?.textContent).toContain('158.24');
+    expect(totalText(root)).not.toContain('1,131.40');
+    expect(rowValue(root, 'Envío')).toContain('99.00');
+    submit(root);
+    await settle();
+    expect(api.checkouts[0]).toMatchObject({
+      shipping_rate_id: 'manual:flat',
+      shipping_address: { postal_code: '12345' },
+    });
+    expect(api.checkouts[0]).not.toHaveProperty('total_amount');
+    expect(api.checkouts[0]).not.toHaveProperty('tax_amount');
+  });
+
+  it('displays a quoted free-shipping discount and its final total', async () => {
+    shippingTotals = fixedQuote({ discount_amount: 9900, total_amount: 89000 });
+    const root = await openCheckout();
+    expect(rowValue(root, 'Descuento')).toContain('99.00');
+    expect(rowValue(root, 'Envío')).toContain('99.00');
+    expect(totalText(root)).toContain('890.00');
+    expect(totalText(root)).not.toContain('989.00');
+    submit(root);
+    await settle();
+    expect(api.checkouts).toHaveLength(1);
+    expect(api.checkouts[0]).toMatchObject({ shipping_rate_id: 'manual:flat' });
+  });
+
+  it.each(['missing', 'wrong currency'] as const)(
+    'defers final amounts for a %s quote instead of inventing a delivered total',
+    async (kind) => {
+      shippingTotals = kind === 'missing' ? null : fixedQuote({ currency: 'USD' });
+      const root = await openCheckout();
+      expect(totalText(root)).toBe('Se confirma al pagar');
+      expect(root.querySelector('[data-tax]')?.textContent).toBe('Se confirma al pagar');
+      expect(root.textContent).toContain('Los impuestos y el total finales se confirman antes del pago.');
+      submit(root);
+      await settle();
+      expect(api.checkouts).toHaveLength(1);
+      expect(api.checkouts[0]).not.toHaveProperty('total_amount');
+    },
+  );
+
+  it('hides the earlier amount immediately after an address change and while its quote waits', async () => {
+    const root = await openCheckout();
+    expect(totalText(root)).toContain('989.00');
+    let release = () => {};
+    rateResponseWait = new Promise<void>((resolve) => { release = resolve; });
+    shippingRateAmount = 14900;
+    shippingTotals = fixedQuote({ shipping_amount: 14900, total_amount: 103900 });
+    try {
+      setInput(root, 'postal_code', '54321');
+      expect(totalText(root)).toBe('Actualizando…');
+      expect((root.querySelector('button[type="submit"]') as HTMLButtonElement).disabled).toBe(true);
+      submit(root);
+      await settleQuote();
+      expect(api.checkouts).toHaveLength(0);
+      expect(totalText(root)).toBe('Actualizando…');
+      release();
+      await settle();
+      expect(totalText(root)).toContain('1,039.00');
+      expect((root.querySelector('button[type="submit"]') as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      release();
+    }
+  });
+
+  it('cannot replace a newer quote with an older address response arriving late', async () => {
+    const root = await openCheckout();
+    let releaseOlder = () => {};
+    rateResponseWait = new Promise<void>((resolve) => { releaseOlder = resolve; });
+    shippingRateAmount = 14900;
+    shippingTotals = fixedQuote({ shipping_amount: 14900, total_amount: 103900 });
+    try {
+      setInput(root, 'postal_code', '54321');
+      await settleQuote();
+      expect(totalText(root)).toBe('Actualizando…');
+      rateResponseWait = null;
+      shippingRateAmount = 19900;
+      shippingTotals = fixedQuote({ shipping_amount: 19900, total_amount: 108900 });
+      setInput(root, 'postal_code', '67890');
+      await settleQuote();
+      expect(totalText(root)).toContain('1,089.00');
+      releaseOlder();
+      await settle();
+      expect(totalText(root)).toContain('1,089.00');
+      expect((root.querySelector('button[type="submit"]') as HTMLButtonElement).disabled).toBe(false);
+      submit(root);
+      await settle();
+      expect(api.checkouts[0]).toMatchObject({ shipping_address: { postal_code: '67890' } });
+    } finally {
+      releaseOlder();
+    }
+  });
+
+  it('invalidates an earlier quote when cart quantities change and fetches the new total', async () => {
+    const root = await openCheckout();
+    expect(totalText(root)).toContain('989.00');
+    shippingTotals = fixedQuote({ subtotal_amount: 178000, total_amount: 187900 });
+    await Sellbase.cart.add('v1', 1);
+    expect(totalText(root)).toBe('Actualizando…');
+    await settle();
+    expect(totalText(root)).toContain('1,879.00');
+    expect(rowValue(root, 'Subtotal')).toContain('1,780.00');
+  });
 });
 
 describe('<sellbase-checkout-return>', () => {

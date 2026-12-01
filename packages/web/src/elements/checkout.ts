@@ -1,4 +1,4 @@
-import type { ShippingRate } from '@sellbase/sdk';
+import type { CartView, ShippingRate } from '@sellbase/sdk';
 import { api } from '../api.js';
 import { esc, SellbaseElement } from '../base.js';
 import { getConfig } from '../config.js';
@@ -25,6 +25,9 @@ export class SellbaseCheckout extends SellbaseElement {
   private rates: ShippingRate[] = [];
   private rateId: string | null = null;
   private quoting = false;
+  private quoteCart: CartView | null = null;
+  private quotedAddress: string | null = null;
+  private quoteRequest = 0;
   private quoteTimer: ReturnType<typeof setTimeout> | null = null;
   private payMode: 'full' | 'deposit' = 'full';
   private consent = false;
@@ -66,8 +69,27 @@ export class SellbaseCheckout extends SellbaseElement {
     else this.update();
   }
 
+  override update() {
+    super.update();
+    // A cart mutation invalidates its earlier delivery quote, even if the address stayed put.
+    if (
+      !this.storeLoading &&
+      state.cart?.requires_shipping &&
+      !this.hostedShipping() &&
+      state.cart !== this.quoteCart &&
+      !this.quoting &&
+      !this.quoteTimer
+    ) {
+      this.quoteTimer = setTimeout(() => {
+        this.quoteTimer = null;
+        void this.quote();
+      }, 0);
+    }
+  }
+
   override disconnectedCallback() {
     super.disconnectedCallback();
+    this.quoteRequest += 1;
     if (this.quoteTimer) clearTimeout(this.quoteTimer);
     this.quoteTimer = null;
   }
@@ -101,19 +123,50 @@ export class SellbaseCheckout extends SellbaseElement {
     return Boolean(this.address.line1 && this.address.city && this.address.postal_code);
   }
 
+  private quoteMatches(needsAddress: boolean) {
+    return (
+      this.quoteCart === state.cart &&
+      (!needsAddress ||
+        (this.addressReady() && this.quotedAddress === JSON.stringify(this.address)))
+    );
+  }
+
+  private quotePending(needsAddress: boolean) {
+    return (
+      this.quoting ||
+      state.updating ||
+      this.quoteCart !== state.cart ||
+      (this.addressReady() && !this.quoteMatches(needsAddress))
+    );
+  }
+
   private async quote() {
     if (!state.token || !state.cart?.requires_shipping || this.hostedShipping()) return;
+    const request = ++this.quoteRequest;
+    const token = state.token;
+    const cart = state.cart;
+    const body = this.addressReady() ? { ...this.address } : undefined;
+    this.quoteCart = cart;
     this.quoting = true;
     this.update();
     try {
-      const body = this.addressReady() ? { ...this.address } : undefined;
-      this.rates = (await api.shippingRates(state.token, body)).rates;
+      const result = await api.shippingRates(token, body);
+      if (request !== this.quoteRequest) return;
+      if (state.cart !== cart || state.token !== token || this.hostedShipping()) {
+        this.rates = [];
+        this.rateId = null;
+        return;
+      }
+      this.rates = result.rates;
+      this.quotedAddress = body ? JSON.stringify(body) : null;
       if (!this.rates.some((r) => r.id === this.rateId)) this.rateId = this.rates[0]?.id ?? null;
     } catch {
-      this.rates = [];
+      if (request === this.quoteRequest) this.rates = [];
     } finally {
-      this.quoting = false;
-      this.update();
+      if (request === this.quoteRequest) {
+        this.quoting = false;
+        this.update();
+      }
     }
   }
 
@@ -123,7 +176,11 @@ export class SellbaseCheckout extends SellbaseElement {
       this.address[el.name] = el.value;
       // Re-quote only once the address settles.
       if (this.quoteTimer) clearTimeout(this.quoteTimer);
-      this.quoteTimer = setTimeout(() => void this.quote(), 600);
+      this.quoteTimer = setTimeout(() => {
+        this.quoteTimer = null;
+        void this.quote();
+      }, 600);
+      this.update();
     } else if (el.name === 'rate') {
       this.rateId = el.value;
       this.update();
@@ -167,7 +224,9 @@ export class SellbaseCheckout extends SellbaseElement {
       this.storeLoading ||
       this.sending ||
       (consentText && !this.consent) ||
-      (merchantShipping && (!rate || this.quoting))
+      (merchantShipping &&
+        (!rate || rate.currency !== c.currency || this.quotePending(needsAddress) ||
+          !this.quoteMatches(needsAddress)))
     )
       return;
     this.sending = true;
@@ -207,7 +266,18 @@ export class SellbaseCheckout extends SellbaseElement {
     const merchantShipping = c.requires_shipping && !hostedShipping;
     const rate = this.rates.find((r) => r.id === this.rateId);
     const needsAddress = merchantShipping && (rate?.requires_address ?? true);
-    const shipping = merchantShipping ? (rate?.amount ?? 0) : 0;
+    const quotePending = merchantShipping && this.quotePending(needsAddress);
+    const quotedTotals =
+      merchantShipping &&
+      !quotePending &&
+      this.quoteMatches(needsAddress) &&
+      rate?.currency === c.currency &&
+      rate.totals?.currency === c.currency
+        ? rate.totals
+        : undefined;
+    const totals = quotedTotals ?? c.totals;
+    const awaitingTotals = merchantShipping && !quotedTotals;
+    const shipping = quotedTotals?.shipping_amount ?? rate?.amount;
     const input = (name: string, label: string, auto: string, required = true, id = `f-${name}`) =>
       `<label class="field" for="${id}">${esc(label)}<input class="input" part="input" id="${id}" name="${name}" autocomplete="${auto}" ${required ? 'required' : ''} value="${esc(this.address[name] ?? '')}"></label>`;
     const consentText = this.consentText();
@@ -215,7 +285,8 @@ export class SellbaseCheckout extends SellbaseElement {
     const disabled =
       this.sending ||
       (Boolean(consentText) && !this.consent) ||
-      (merchantShipping && (!rate || this.quoting));
+      (merchantShipping &&
+        (!rate || rate.currency !== c.currency || quotePending || !this.quoteMatches(needsAddress)));
     return `<form class="checkout" data-form="checkout">
       <div class="stack">
         <fieldset><legend>${esc(s.contact)}</legend>
@@ -255,7 +326,7 @@ export class SellbaseCheckout extends SellbaseElement {
         ${
           deposit !== null && deposit < c.totals.total_amount
             ? `<fieldset><legend>${esc(s.pay)}</legend>
-                <label class="option"><input type="radio" name="pay_mode" value="deposit" ${this.payMode === 'deposit' ? 'checked' : ''}> ${esc(s.payDeposit(f(deposit)))}</label>
+                <label class="option"><input type="radio" name="pay_mode" value="deposit" ${this.payMode === 'deposit' ? 'checked' : ''}> ${esc(merchantShipping ? s.payDepositUnknown : s.payDeposit(f(deposit)))}</label>
                 <label class="option"><input type="radio" name="pay_mode" value="full" ${this.payMode === 'full' ? 'checked' : ''}> ${esc(s.payFull)}</label>
               </fieldset>`
             : ''
@@ -264,16 +335,17 @@ export class SellbaseCheckout extends SellbaseElement {
       <aside class="summary" aria-label="${esc(s.summary)}">
         <ul class="lines">${c.items.map((i) => `<li class="line"><span style="flex:1">${i.quantity > 1 ? `${i.quantity} × ` : ''}${esc(i.title)}${i.variant_title ? ` <span class="muted small">(${esc(i.variant_title)})</span>` : ''}</span><span>${esc(f(i.total_amount))}</span></li>`).join('')}</ul>
         <div class="totals"><dl>
-          <div class="row"><dt>${esc(s.subtotal)}</dt><dd>${esc(f(c.totals.subtotal_amount))}</dd></div>
-          ${c.totals.discount_amount > 0 ? `<div class="row success"><dt>${esc(s.discount)}</dt><dd>−${esc(f(c.totals.discount_amount))}</dd></div>` : ''}
-          ${c.requires_shipping ? `<div class="row"><dt>${esc(s.shipping)}</dt><dd>${esc(hostedShipping ? s.shippingOnStripe : rate ? (shipping ? f(shipping) : s.free) : '—')}</dd></div>` : ''}
-          <div class="row strong"><dt>${esc(hostedPricing ? s.provisionalTotal : s.total)}</dt><dd data-total>${esc(f(c.totals.total_amount + shipping))}</dd></div>
+          <div class="row"><dt>${esc(s.subtotal)}</dt><dd>${esc(f(totals.subtotal_amount))}</dd></div>
+          ${totals.discount_amount > 0 ? `<div class="row success"><dt>${esc(s.discount)}</dt><dd>−${esc(f(totals.discount_amount))}</dd></div>` : ''}
+          ${c.requires_shipping ? `<div class="row"><dt>${esc(s.shipping)}</dt><dd>${esc(hostedShipping ? s.shippingOnStripe : quotePending ? s.updating : rate?.currency === c.currency && shipping !== undefined ? (shipping ? f(shipping) : s.free) : '—')}</dd></div>` : ''}
+          <div class="row strong"><dt>${esc(hostedPricing ? s.provisionalTotal : merchantShipping ? s.estimatedTotal : s.total)}</dt><dd data-total>${esc(quotePending ? s.updating : awaitingTotals ? s.confirmedAtPayment : f(totals.total_amount))}</dd></div>
+          ${
+            totals.tax_amount > 0 || awaitingTotals || quotePending
+              ? `<div class="row"><dt>${esc(hostedPricing ? s.estimatedTaxes : totals.tax_mode === 'inclusive' ? s.includedTaxes : s.taxes)}</dt><dd data-tax>${esc(quotePending ? s.updating : awaitingTotals ? s.confirmedAtPayment : f(totals.tax_amount))}</dd></div>`
+              : ''
+          }
         </dl></div>
-        ${
-          hostedDiscounts && c.totals.tax_amount > 0
-            ? `<p class="muted small">${esc(c.totals.tax_mode === 'inclusive' ? s.estimatedTaxIncluded(f(c.totals.tax_amount)) : `${s.estimatedTaxes}: ${f(c.totals.tax_amount)}`)}</p>`
-            : ''
-        }
+        ${awaitingTotals && !quotePending ? `<p class="muted small">${esc(s.finalTaxAndTotal)}</p>` : ''}
         ${hostedPricing ? `<p class="muted small">${esc(s.stripeTotal)}</p>` : ''}
         ${consentText ? `<label class="option small" style="margin-top:1em"><input type="checkbox" name="consent" required ${this.consent ? 'checked' : ''}> ${esc(consentText)}</label>` : ''}
         <button class="btn" part="button" type="submit" ${disabled ? 'disabled' : ''}>${esc(this.sending ? s.redirecting : hostedPricing ? s.continueToStripe : s.pay)}</button>
