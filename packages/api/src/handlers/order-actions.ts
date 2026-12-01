@@ -1,4 +1,4 @@
-import { derivePaymentStatus, formatMoney, routes, sellbaseError } from '@sellbase/core';
+import { formatMoney, routes, sellbaseError } from '@sellbase/core';
 import type { Hono } from 'hono';
 import type { Sql, TransactionSql } from 'postgres';
 import { actorRef, authorize, sha256Hex, type Actor } from '../auth.js';
@@ -8,6 +8,7 @@ import { refreshOrderStatus } from '../fulfillment.js';
 import { register, type AppOptions, type RequestIdentity } from '../http.js';
 import { kickJobs } from '../jobs.js';
 import { loadOrderDetail } from './orders.js';
+import { applyRefundState } from '../refund-provider-events.js';
 
 interface OrderRow {
   id: string;
@@ -221,6 +222,9 @@ export async function refundOrder(
       amount: prepared.value,
       reason,
       idempotency_key: `refund-${prepared.refundId}`,
+      refund_id: prepared.refundId,
+      store_id: storeId,
+      notify_customer: notify,
     });
   } catch {
     // The provider may have accepted the refund before its response was lost.
@@ -233,28 +237,38 @@ export async function refundOrder(
     );
   }
 
-  await sql.begin(async (tx) => {
+  const finalStatus = await sql.begin(async (tx) => {
     const order = await lockOrder(tx, storeId, orderId);
-    await tx`update sellbase.refunds set status = ${result.status}, provider_refund_id = ${result.provider_refund_id} where id = ${prepared.refundId}`;
-    // Commit the provider's pending/failed state before returning an error. Throwing
-    // here would roll it back, and pending is not money returned to the customer.
-    if (result.status !== 'succeeded') return;
-    const refunded = order.amount_refunded + prepared.value;
-    await tx`
-      update sellbase.orders set amount_refunded = ${refunded},
-             payment_status = ${derivePaymentStatus({ total_amount: order.total_amount, amount_paid: order.amount_paid, amount_refunded: refunded })}
-       where id = ${order.id}`;
-    await timeline(
-      tx,
-      order,
-      actor,
-      'refund.created',
-      `Refunded ${formatMoney(prepared.value, order.currency)}: ${reason}`,
-      { amount: prepared.value, refund_id: prepared.refundId, reason },
-    );
-    await tx`select sellbase.emit_event(${storeId}, 'refund.created', 'order', ${order.id}, ${tx.json({ amount: prepared.value, notify } as never)})`;
+    const [refund] = await tx<
+      {
+        id: string;
+        amount: number;
+        reason: string;
+        status: 'pending' | 'succeeded' | 'failed';
+        provider_refund_id: string | null;
+      }[]
+    >`
+      select id, amount, reason, status, provider_refund_id from sellbase.refunds
+       where id = ${prepared.refundId} and store_id = ${storeId} for update`;
+    if (!refund) throw new Error('The durable refund claim is missing');
+    if (refund.provider_refund_id) {
+      if (refund.provider_refund_id !== result.provider_refund_id) {
+        throw sellbaseError(
+          'INVALID_TRANSITION',
+          'The refund is already bound to a different provider outcome.',
+          'Reconcile the provider refund identity before retrying.',
+          { refund_id: prepared.refundId },
+        );
+      }
+      // A verified webhook can commit before this older create response arrives.
+      // Preserve its state, including a later failure, and never count it twice.
+      return refund.status;
+    }
+    const { actor_type, actor_id } = actorRef(actor);
+    await applyRefundState(tx, order, refund, result, { actor_type, actor_id, notify });
+    return result.status;
   });
-  if (result.status === 'failed') {
+  if (finalStatus === 'failed') {
     throw sellbaseError(
       'VALIDATION_ERROR',
       'The payment provider rejected the refund.',
@@ -262,7 +276,7 @@ export async function refundOrder(
       { refund_id: prepared.refundId },
     );
   }
-  if (result.status === 'pending') {
+  if (finalStatus === 'pending') {
     throw sellbaseError(
       'INVALID_TRANSITION',
       'The payment provider is still processing this refund.',
