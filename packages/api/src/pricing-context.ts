@@ -157,7 +157,11 @@ export async function loadCartLines(sql: Sql, cartId: string): Promise<LineRow[]
            coalesce((select array_agg(cp.collection_id) from sellbase.collection_products cp
                       where cp.product_id = p.id), '{}') as collection_ids,
            coalesce(ps.requires_shipping, p.type = 'physical') as requires_shipping,
-           (select m.url from sellbase.product_media m where m.product_id = p.id order by m.position limit 1) as image_url,
+           (select m.url from sellbase.product_media m
+             where m.product_id = p.id and m.store_id = p.store_id and m.kind = 'image'
+             order by case when m.variant_id = v.id then 0 else 1 end,
+                      m.position, m.created_at, m.id
+             limit 1) as image_url,
            inv.available as available_quantity, ci.booking_slot, ss.duration_min, ss.deposit_amount,
            (select r.name from sellbase.resources r where r.id = (ci.booking_slot ->> 'resource_id')::uuid) as resource_name,
            (select st.timezone from sellbase.stores st where st.id = p.store_id) as store_timezone,
