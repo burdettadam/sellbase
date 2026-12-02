@@ -244,20 +244,29 @@ export function Login() {
 /** First visit from an invitation (or a reset link): choose a password. */
 export function SetPassword() {
   const { supabase, t, setNeedsPassword } = useAdmin();
+  const inFlight = useRef(false);
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function save(e: FormEvent) {
+  async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (inFlight.current || password.length < 8 || !e.currentTarget.reportValidity()) return;
+    inFlight.current = true;
     setBusy(true);
     setError(null);
-    const { error: err } = await supabase.auth.updateUser({ password });
-    setBusy(false);
-    if (err) setError(err.message);
-    else {
-      window.history.replaceState(null, '', window.location.pathname);
-      setNeedsPassword(false);
+    try {
+      const { error: err } = await supabase.auth.updateUser({ password });
+      if (err) setError(err.message);
+      else {
+        window.history.replaceState(null, '', window.location.pathname);
+        setNeedsPassword(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.common.error);
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
     }
   }
 
@@ -276,6 +285,7 @@ export function SetPassword() {
             autoComplete="new-password"
             minLength={8}
             required
+            disabled={busy}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />

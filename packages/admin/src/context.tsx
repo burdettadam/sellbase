@@ -30,6 +30,18 @@ interface AdminContextValue {
 const AdminContext = createContext<AdminContextValue | null>(null);
 
 export function AdminProvider({ config, children }: { config: AdminConfig; children: ReactNode }) {
+  // Capture the implicit-flow hint before the client can consume the URL.
+  // The session still comes from Supabase; a type or error fragment alone is not a reset.
+  const [needsPassword, setNeedsPassword] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const type = params.get('type');
+    return (
+      (type === 'invite' || type === 'recovery') &&
+      !['error', 'error_code', 'error_description'].some((key) => params.has(key)) &&
+      Boolean(params.get('access_token') && params.get('refresh_token'))
+    );
+  });
   const supabase = useMemo(
     () =>
       createClient(config.supabaseUrl, config.supabaseAnonKey, {
@@ -39,10 +51,6 @@ export function AdminProvider({ config, children }: { config: AdminConfig; child
   );
   const [session, setSession] = useState<Session | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
-  // Read before supabase-js consumes the URL hash of an invite or recovery link.
-  const [needsPassword, setNeedsPassword] = useState(
-    () => typeof window !== 'undefined' && /type=(invite|recovery)/.test(window.location.hash),
-  );
   const [currency, setCurrency] = useState('MXN');
   const sessionRef = useRef<Session | null>(null);
   const [queryClient] = useState(
@@ -50,18 +58,37 @@ export function AdminProvider({ config, children }: { config: AdminConfig; child
   );
 
   useEffect(() => {
-    void supabase.auth.getSession().then(({ data }) => {
-      sessionRef.current = data.session;
-      setSession(data.session);
-      setSessionReady(true);
-    });
-    const { data } = supabase.auth.onAuthStateChange((event, next) => {
-      if (event === 'PASSWORD_RECOVERY') setNeedsPassword(true);
+    let active = true;
+    let authEventObserved = false;
+    const applySession = (next: Session | null) => {
+      if (!active) return;
       sessionRef.current = next;
       setSession(next);
-      if (!next) queryClient.clear();
+      setSessionReady(true);
+      if (!next) {
+        setNeedsPassword(false);
+        queryClient.clear();
+      }
+    };
+    const { data } = supabase.auth.onAuthStateChange((event, next) => {
+      if (!active) return;
+      authEventObserved = true;
+      if (event === 'PASSWORD_RECOVERY' && next) setNeedsPassword(true);
+      applySession(event === 'SIGNED_OUT' ? null : next);
     });
-    return () => data.subscription.unsubscribe();
+    // A newer auth event wins over an older initial read, including sign-out.
+    void supabase.auth.getSession().then(
+      ({ data: initial, error }) => {
+        if (!authEventObserved) applySession(error ? null : initial.session);
+      },
+      () => {
+        if (!authEventObserved) applySession(null);
+      },
+    );
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
   }, [supabase, queryClient]);
 
   // Every admin write goes through the API with the staff session (ADR 0004).
