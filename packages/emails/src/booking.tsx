@@ -65,6 +65,7 @@ export function BookingBlock({
           {t.joinOnline}
         </Button>
       )}
+      {booking.meeting_url && ' '}
       <Link href={booking.calendar_url} style={{ color: accent, fontSize: 14 }}>
         {t.addToCalendar}
       </Link>
