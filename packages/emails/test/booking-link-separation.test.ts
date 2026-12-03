@@ -16,7 +16,8 @@ const expected = {
     join: 'Join the meeting',
     calendar: 'Add to Google Calendar',
     confirmation: 'Order #710001 confirmed',
-    reminder: 'Reminder: Synthetic appointment <safe> & care, Synthetic store-local appointment, 09:00',
+    reminder:
+      'Reminder: Synthetic appointment <safe> & care, Synthetic store-local appointment, 09:00',
     rescheduled: 'Your Synthetic appointment <safe> & care appointment was rescheduled',
     cancelled: 'Your Synthetic appointment <safe> & care appointment was cancelled',
   },
@@ -24,7 +25,8 @@ const expected = {
     join: 'Entrar a la reunión',
     calendar: 'Agregar a Google Calendar',
     confirmation: 'Pedido #710002 confirmado',
-    reminder: 'Recordatorio: Synthetic appointment <safe> & care, Synthetic store-local appointment, 09:00',
+    reminder:
+      'Recordatorio: Synthetic appointment <safe> & care, Synthetic store-local appointment, 09:00',
     rescheduled: 'Tu cita de Synthetic appointment <safe> & care cambió de horario',
     cancelled: 'Tu cita de Synthetic appointment <safe> & care fue cancelada',
   },
@@ -69,10 +71,12 @@ function assertLinks(
     // An exact URL token and real whitespace are both required. A substring
     // check alone accepts the historical broken URL ending in "onlyAdd".
     expect(email.text).toContain(`${copy.join} ${MEETING}`);
-    expect(email.text).toMatch(new RegExp(
-      `${escapeRegExp(MEETING)}[ \\t\\r\\n]+${escapeRegExp(copy.calendar)}[ \\t\\r\\n]+${escapeRegExp(CALENDAR)}(?=[ \\t\\r\\n]|$)`,
-      'u',
-    ));
+    expect(email.text).toMatch(
+      new RegExp(
+        `${escapeRegExp(MEETING)}[ \\t\\r\\n]+${escapeRegExp(copy.calendar)}[ \\t\\r\\n]+${escapeRegExp(CALENDAR)}(?=[ \\t\\r\\n]|$)`,
+        'u',
+      ),
+    );
     expect(email.text).not.toContain(`${MEETING}${copy.calendar}`);
     expect(email.html.split(href(MEETING)).length - 1).toBe(1);
   } else {
@@ -99,23 +103,40 @@ for (const locale of ['en', 'es'] as const) {
             tax_amount: 0,
             tax_mode: 'exclusive',
             total_amount: 1000,
-            items: [{ title: 'Synthetic booking', variant_title: null, quantity: 1, total_amount: 1000 }],
+            items: [
+              { title: 'Synthetic booking', variant_title: null, quantity: 1, total_amount: 1000 },
+            ],
             requires_shipping: false,
           },
           downloads: [],
           bookings: [appointment(meeting)],
         };
-        assertLinks(await renderOrderConfirmation(props), locale, meeting, expected[locale].confirmation);
+        assertLinks(
+          await renderOrderConfirmation(props),
+          locale,
+          meeting,
+          expected[locale].confirmation,
+        );
       });
 
       it(`keeps exact reminder URLs with meeting=${meeting}`, async () => {
-        const email = await renderBookingNotice({ brand, locale, booking: appointment(meeting), kind: 'reminder' });
+        const email = await renderBookingNotice({
+          brand,
+          locale,
+          booking: appointment(meeting),
+          kind: 'reminder',
+        });
         assertLinks(email, locale, meeting, expected[locale].reminder);
       });
     }
 
     it('separates both links for rescheduled appointments', async () => {
-      const email = await renderBookingNotice({ brand, locale, booking: appointment(true), kind: 'rescheduled' });
+      const email = await renderBookingNotice({
+        brand,
+        locale,
+        booking: appointment(true),
+        kind: 'rescheduled',
+      });
       assertLinks(email, locale, true, expected[locale].rescheduled);
     });
 
